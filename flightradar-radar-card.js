@@ -1,5 +1,5 @@
 /**
- * flightradar-radar-card v1.2.1
+ * flightradar-radar-card v1.2.2
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map.
@@ -68,7 +68,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.2.1';
+const CARD_VERSION = '1.2.2';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;

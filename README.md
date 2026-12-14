@@ -1,7 +1,7 @@
 # Flightradar Radar Card
 
 [![Release](https://img.shields.io/github/v/release/Ehrenholm/flightradar-radar-card)](https://github.com/Ehrenholm/flightradar-radar-card/releases/latest)
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/docs/faq/custom_repositories)
+[![Validate](https://github.com/Ehrenholm/flightradar-radar-card/actions/workflows/validate.yaml/badge.svg)](https://github.com/Ehrenholm/flightradar-radar-card/actions/workflows/validate.yaml)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20me-ff5f5f?logo=ko-fi&logoColor=white)](https://ko-fi.com/ehrenholm)
 
 A round, retro radar-scope Lovelace card for Home Assistant that displays live
@@ -55,7 +55,7 @@ contacts board.
 
 The card reads the `flights` attribute of a sensor created by the
 [FlightRadar24 integration](https://github.com/AlexandrErohin/home-assistant-flightradar24)
-(install it via HACS first). Note down two things from that integration's
+(install it from the Marketplace first). Note down two things from that integration's
 configuration:
 
 - the **radius** — set the card's `radius_km` to the same value (it is not
@@ -65,19 +65,27 @@ configuration:
 
 ## Installation
 
-### HACS (recommended)
+### Marketplace (recommended)
 
-Until the card is in the HACS default store, add it as a custom repository:
+Home Assistant 2026.11 and newer have the Marketplace (formerly HACS) built
+in under **Settings → Marketplace**.
 
-1. HACS → ⋮ (top right) → **Custom repositories**
+<!-- ha-marketplace:exclude-start -->
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=Ehrenholm&repository=flightradar-radar-card&category=plugin)
+
+Click the button above, or add the card by hand. Until it is listed in the
+Marketplace catalog, add it as a custom repository:
+
+1. Settings → Marketplace → ⋮ (top right) → **Custom repositories**
+   (on Home Assistant older than 2026.11: HACS → ⋮ → **Custom repositories**)
 2. Repository: `https://github.com/Ehrenholm/flightradar-radar-card`,
    type: **Dashboard** → Add
-3. Search for **Flightradar Radar Card** in HACS and install it
-4. HACS registers the dashboard resource automatically — just reload your
-   browser when prompted
+3. Search for **Flightradar Radar Card** and install it
+<!-- ha-marketplace:exclude-end -->
 
-Updates then appear in HACS like any other card, with correct cache-busting
-(no manual version juggling).
+The Marketplace registers the dashboard resource automatically — just reload
+your browser when prompted. Updates then appear like any other card, with
+correct cache-busting (no manual version juggling).
 
 ### Manual
 
@@ -187,8 +195,8 @@ anonymous track for them.
 **The card looks outdated after an update.**
 Compare the version in the map's bottom-right corner with the release you
 installed. With manual installs, bump the `?v=` number on the resource URL;
-on the companion app also use *Reset frontend cache*. HACS installs handle
-this automatically.
+on the companion app also use *Reset frontend cache*. Marketplace (HACS)
+installs handle this automatically.
 
 **The scope is cut off at the bottom on my wall tablet.**
 `fit_height` (on by default) caps the scope to the screen height minus
