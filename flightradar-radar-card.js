@@ -1,5 +1,5 @@
 /**
- * flightradar-radar-card v1.2.2
+ * flightradar-radar-card v1.3.0
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map.
@@ -45,6 +45,12 @@
  *                            # template with your own ?api_key=... if you prefer those.
  *   tile_attribution: '...'  # optional, attribution text shown for a custom tile_url
  *   debug: false             # optional, show viewport/size diagnostics in the readout
+ *   ais_source: live_track_ships  # optional, also show ships: the `source` of the AIS
+ *                            # integration's geo_location entities (LiveTrackShips:
+ *                            # live_track_ships). With ais_source set, `entity` may be
+ *                            # left out for a ships-only scope
+ *   stationary_ships: dim    # optional: show | dim | hide — anchored/moored ships
+ *   stationary_speed: 0.5    # optional, knots below which a ship counts as stationary
  *
  * Emergency squawks (7700/7600/7500) always paint red, pulse, and sort first.
  * Helicopters are drawn as circle blips (detected from aircraft code/model).
@@ -68,7 +74,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.2.2';
+const CARD_VERSION = '1.3.0';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -81,6 +87,8 @@ const TRAIL_STYLES = ['line', 'dots'];
 const SOUND_MODES = ['none', 'new_contact', 'proximity', 'all'];
 const SPEED_UNITS = ['kts', 'kmh'];
 const ALTITUDE_UNITS = ['ft', 'm'];
+const STATIONARY_MODES = ['show', 'dim', 'hide'];
+const DEFAULT_STATIONARY_SPEED_KTS = 0.5;
 const SOUND_STORAGE_KEY = 'flightradar-radar-card-sound-armed';
 
 const SPEAKER_ON_SVG = '<svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3z"/>'
@@ -111,6 +119,96 @@ function isHelicopter(f) {
   return HELI_CODE_RE.test(String(f.aircraft_code || '').toUpperCase())
     || HELI_MODEL_RE.test(String(f.aircraft_model || ''));
 }
+
+// ---- AIS (ships) ----
+// Ships come from an AIS integration's geo_location entities, picked by their
+// `source` attribute. Integrations name the same AIS fields differently
+// (LiveTrackShips: speed_kmh / course_deg / heading_deg; aisstream-based ones:
+// sog_knots / cog_degrees / true_heading), so every field tries the known names.
+
+// AIS objects that are not vessels: fishing-gear buoys, aids to navigation and
+// shore base stations never move and would only clutter the scope
+const AIS_SKIP_KINDS = new Set(['net_buoy', 'aton', 'base_station']);
+// ITU-R M.1371 navigational status: 1 at anchor, 5 moored, 6 aground
+const AIS_STATIONARY_NAV_TEXT = { 1: 'at anchor', 5: 'moored', 6: 'aground' };
+const AIS_STATIONARY_NAV_RE = /anchor|moored|aground/i;
+
+function num(v) {
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function firstNum(...vals) {
+  for (const v of vals) {
+    const n = num(v);
+    if (n != null) return n;
+  }
+  return null;
+}
+
+function photoUrl(v) {
+  if (!v) return '';
+  if (typeof v === 'string') return v;
+  if (typeof v === 'object') return v.url || v.src || v.thumbnail || v.thumb || '';
+  return '';
+}
+
+function parseShip(stateObj) {
+  const a = stateObj.attributes || {};
+  const lat = num(a.latitude);
+  const lon = num(a.longitude);
+  if (lat == null || lon == null) return null;
+  const kind = String(a.object_kind || 'vessel');
+  if (AIS_SKIP_KINDS.has(kind)) return null;
+  const mmsi = field(a.mmsi) || field(a.identity)
+    || stateObj.entity_id.replace(/^geo_location\.(vessel_)?/, '');
+
+  let kts = firstNum(a.sog_knots, a.speed_knots, a.speed_kts, a.sog);
+  if (kts == null) {
+    const kmh = num(a.speed_kmh);
+    if (kmh != null) kts = kmh / 1.852;
+  }
+  if (kts == null || kts >= 102.2) kts = 0; // 102.3 kn = AIS "not available"
+  let course = firstNum(a.course_deg, a.cog_degrees, a.cog, a.course);
+  if (course != null && course >= 360) course = null; // 360 = not available
+  let heading = firstNum(a.heading_deg, a.true_heading, a.heading);
+  if (heading != null && heading >= 360) heading = null; // 511 = not available
+
+  const nav = a.nav_status;
+  const navCode = num(nav);
+  const navStationary = navCode != null
+    ? navCode in AIS_STATIONARY_NAV_TEXT
+    : AIS_STATIONARY_NAV_RE.test(String(nav || ''));
+  // some integrations send the numeric AIS ship type next to a readable label
+  const type = field(a.ship_type_label) || (num(a.ship_type) == null ? field(a.ship_type) : '');
+
+  return {
+    id: `ais-${mmsi}`,
+    mmsi,
+    lat,
+    lon,
+    kts,
+    // motion follows course over ground; the glyph points along the bow
+    course: course ?? heading ?? 0,
+    heading: heading ?? course ?? 0,
+    name: field(a.name) || field(a.friendly_name) || `MMSI ${mmsi}`,
+    type,
+    dest: field(a.destination),
+    length: num(a.length_m),
+    navStationary,
+    // only an anchored/moored/aground status names a still ship; a slow ship
+    // reporting "under way" is just labelled stationary
+    navText: !navStationary ? '' : (navCode != null ? AIS_STATIONARY_NAV_TEXT[navCode] : field(nav)),
+    photo: photoUrl(a.marker_photo) || photoUrl(a.photo),
+    distress: kind === 'distress_beacon',
+  };
+}
+
+const SHIP_SVG = '<svg viewBox="0 0 14 14">'
+  + '<path class="hull" d="M7 .5 L10.5 4.5 L10.5 13.5 L3.5 13.5 L3.5 4.5 Z"/>'
+  + '<g class="anchor"><circle cx="7" cy="2.6" r="1.6"/>'
+  + '<path d="M7 4.2 V12.8 M4.5 6.5 H9.5 M2.2 9.5 Q7 15.5 11.8 9.5"/></g></svg>';
 
 // Leaflet is loaded as a private ES module and kept in LEAF, never in window.L.
 // Home Assistant's own map cards use the global L (with the markercluster plugin
@@ -280,6 +378,18 @@ const CARD_CSS = `
     background:rgba(0,0,0,.35);
     transform-origin:50% 50%;
   }
+  .blip-shape.ship{
+    width:14px; height:14px; border:0;
+    transform-origin:50% 50%;
+  }
+  .blip-shape.ship svg{ display:block; width:14px; height:14px; overflow:visible; }
+  .blip-shape.ship .hull{ fill:var(--blip-color, var(--green)); }
+  .blip-shape.ship .anchor{
+    display:none; fill:none; stroke:var(--blip-color, var(--green));
+    stroke-width:1.5; stroke-linecap:round;
+  }
+  .blip-shape.ship.moored .hull{ display:none; }
+  .blip-shape.ship.moored .anchor{ display:inline; }
   .blip-tag{
     display:none; position:absolute; left:16px; top:-16px;
     padding:2px 6px; white-space:nowrap;
@@ -373,7 +483,7 @@ function toRad(d) { return d * Math.PI / 180; }
 // ---- Visual config editor (rendered by HA's card editor dialog via ha-form) ----
 
 const EDITOR_SCHEMA = [
-  { name: 'entity', required: true, selector: { entity: { domain: 'sensor' } } },
+  { name: 'entity', selector: { entity: { domain: 'sensor' } } },
   { name: 'radius_km', selector: { number: { min: 1, max: 500, step: 1, mode: 'box' } } },
   { name: 'contacts_position', selector: { select: { mode: 'dropdown', options: CONTACTS_POSITIONS.map((v) => ({ value: v, label: v })) } } },
   { name: 'theme', selector: { select: { mode: 'dropdown', options: Object.keys(THEMES).map((v) => ({ value: v, label: v })) } } },
@@ -389,6 +499,9 @@ const EDITOR_SCHEMA = [
   { name: 'stale_after', selector: { number: { min: 0, max: 3600, step: 10, mode: 'box' } } },
   { name: 'speed_unit', selector: { select: { mode: 'dropdown', options: SPEED_UNITS.map((v) => ({ value: v, label: v })) } } },
   { name: 'altitude_unit', selector: { select: { mode: 'dropdown', options: ALTITUDE_UNITS.map((v) => ({ value: v, label: v })) } } },
+  { name: 'ais_source', selector: { text: {} } },
+  { name: 'stationary_ships', selector: { select: { mode: 'dropdown', options: STATIONARY_MODES.map((v) => ({ value: v, label: v })) } } },
+  { name: 'stationary_speed', selector: { number: { min: 0, max: 5, step: 0.1, mode: 'box' } } },
   { name: 'debug', selector: { boolean: {} } },
   { name: 'map_brightness', selector: { number: { min: 0.1, max: 1.5, step: 0.05, mode: 'slider' } } },
   { name: 'sweep_period', selector: { number: { min: 1, max: 20, step: 0.5, mode: 'slider' } } },
@@ -418,6 +531,9 @@ const EDITOR_LABELS = {
   stale_after: 'Warn when data is older than (seconds, 0 = off)',
   speed_unit: 'Speed unit (kts or kmh)',
   altitude_unit: 'Altitude unit (ft or m)',
+  ais_source: 'Ships: AIS source (e.g. live_track_ships, empty = no ships)',
+  stationary_ships: 'Anchored/moored ships (show, dim or hide)',
+  stationary_speed: 'Ship counts as stationary below (knots)',
   debug: 'Show size diagnostics (troubleshooting)',
   map_brightness: 'Map brightness',
   sweep_period: 'Sweep period (seconds)',
@@ -452,6 +568,8 @@ const EDITOR_DEFAULTS = {
   stale_after: 120,
   speed_unit: 'kts',
   altitude_unit: 'ft',
+  stationary_ships: 'dim',
+  stationary_speed: DEFAULT_STATIONARY_SPEED_KTS,
 };
 
 class FlightradarRadarCardEditor extends HTMLElement {
@@ -547,8 +665,8 @@ class FlightradarRadarCard extends HTMLElement {
   }
 
   setConfig(config) {
-    if (!config || !config.entity) {
-      throw new Error('flightradar-radar-card: "entity" is required (e.g. sensor.flightradar24_current_in_area)');
+    if (!config || (!config.entity && !config.ais_source)) {
+      throw new Error('flightradar-radar-card: "entity" is required (e.g. sensor.flightradar24_current_in_area), or "ais_source" for a ships-only scope');
     }
     if (config.radius_km != null && !(Number(config.radius_km) > 0)) {
       throw new Error('flightradar-radar-card: "radius_km" must be a positive number');
@@ -570,6 +688,9 @@ class FlightradarRadarCard extends HTMLElement {
     }
     if (config.altitude_unit != null && !ALTITUDE_UNITS.includes(config.altitude_unit)) {
       throw new Error(`flightradar-radar-card: "altitude_unit" must be one of ${ALTITUDE_UNITS.join(', ')}`);
+    }
+    if (config.stationary_ships != null && !STATIONARY_MODES.includes(config.stationary_ships)) {
+      throw new Error(`flightradar-radar-card: "stationary_ships" must be one of ${STATIONARY_MODES.join(', ')}`);
     }
     this._config = {
       ...config,
@@ -599,6 +720,9 @@ class FlightradarRadarCard extends HTMLElement {
         : (config.tile_url ? '' : DEFAULT_TILE_ATTRIBUTION),
       tile_subdomains: config.tile_subdomains || 'abc',
       debug: config.debug === true,
+      ais_source: config.ais_source ? String(config.ais_source).trim() : '',
+      stationary_ships: config.stationary_ships || 'dim',
+      stationary_speed: Number(config.stationary_speed) >= 0 ? Number(config.stationary_speed) : DEFAULT_STATIONARY_SPEED_KTS,
     };
     this._sweepMs = this._config.sweep_period * 1000;
     this._applyConfigStyles();
@@ -634,6 +758,15 @@ class FlightradarRadarCard extends HTMLElement {
     const consoleEl = this.shadowRoot && this.shadowRoot.querySelector('.console');
     if (consoleEl) {
       consoleEl.className = `console contacts-${cfg.contacts_position}`;
+    }
+    const headId = this.shadowRoot && this.shadowRoot.getElementById('headId');
+    const headAlt = this.shadowRoot && this.shadowRoot.getElementById('headAlt');
+    if (headId && headAlt) {
+      // ships have no altitude: that column shows their course instead
+      const air = !!cfg.entity;
+      const sea = !!cfg.ais_source;
+      headId.textContent = air && sea ? 'Contact' : (sea ? 'Vessel' : 'Flight');
+      headAlt.textContent = air && sea ? 'Alt/Crs' : (sea ? 'Crs' : 'Alt');
     }
     // bezel content depends on radius (ring labels) — rebuild it when config changes
     if (this.shadowRoot && this.shadowRoot.getElementById('bezel')) {
@@ -732,7 +865,11 @@ class FlightradarRadarCard extends HTMLElement {
     if (!this._config) return;
 
     this._tryInitMap();
+    if (this._config.entity) this._ingestFlights(hass);
+    if (this._config.ais_source) this._ingestShips(hass);
+  }
 
+  _ingestFlights(hass) {
     const stateObj = hass.states[this._config.entity];
     if (!stateObj) {
       this._showWarning(`Entity not found: ${this._config.entity}`);
@@ -756,6 +893,27 @@ class FlightradarRadarCard extends HTMLElement {
     } else {
       this._pendingFlights = flights; // applied once Leaflet + map are ready
     }
+  }
+
+  // Ships: every geo_location entity whose `source` matches ais_source. hass is
+  // replaced on any state change in HA, so this runs often — but it is only a
+  // prefix check over entity ids, and the reconcile is skipped unless one of
+  // the matched state objects actually changed (HA keeps unchanged ones
+  // identical by reference).
+  _ingestShips(hass) {
+    if (!this._map) return; // _tryInitMap calls back here once the map exists
+    const src = this._config.ais_source;
+    const states = hass.states;
+    const list = [];
+    for (const id in states) {
+      if (!id.startsWith('geo_location.')) continue;
+      const s = states[id];
+      if (s.attributes && s.attributes.source === src) list.push(s);
+    }
+    const prev = this._lastShipStates;
+    if (prev && prev.length === list.length && list.every((s, i) => s === prev[i])) return;
+    this._lastShipStates = list;
+    this._reconcileShips(list.map(parseShip).filter(Boolean));
   }
 
   get hass() { return this._hass; }
@@ -881,10 +1039,10 @@ class FlightradarRadarCard extends HTMLElement {
         <div class="panel">
           <h2>Contacts <small id="contactCount">0 tracked</small></h2>
           <div class="contact-head">
-            <span>Flight</span><span>Alt</span><span>Spd</span><span>Rng</span>
+            <span id="headId">Flight</span><span id="headAlt">Alt</span><span>Spd</span><span>Rng</span>
           </div>
           <ul class="contact-list" id="contactList"></ul>
-          <div class="contact-photo" id="contactPhoto" hidden><img alt="Aircraft photo"/></div>
+          <div class="contact-photo" id="contactPhoto" hidden><img alt="Contact photo"/></div>
         </div>
       </div>
     `;
@@ -1058,6 +1216,7 @@ class FlightradarRadarCard extends HTMLElement {
       this._pendingFlights = null;
       this._reconcileFlights(flights);
     }
+    if (this._hass && this._config.ais_source) this._ingestShips(this._hass);
   }
 
   _destroyMap() {
@@ -1067,6 +1226,11 @@ class FlightradarRadarCard extends HTMLElement {
       if (ac.dots) ac.dots.forEach((d) => d.remove());
     }
     this._aircraft.clear();
+    // the contacts are gone: make the next hass update redraw them even if
+    // the entities themselves did not change
+    this._lastStateObj = null;
+    this._lastShipStates = null;
+    this._initialShipSyncDone = false;
     if (this._resizeObserver) { this._resizeObserver.disconnect(); this._resizeObserver = null; }
     if (this._map) { this._map.remove(); this._map = null; }
     this._boundary = null;
@@ -1078,10 +1242,11 @@ class FlightradarRadarCard extends HTMLElement {
     return { x, y };
   }
 
-  _makeIcon() {
+  _makeIcon(kind) {
+    const shape = kind === 'sea' ? `<div class="blip-shape ship">${SHIP_SVG}</div>` : '<div class="blip-shape"></div>';
     return LEAF.divIcon({
       className: 'blip-icon',
-      html: '<div class="blip-shape"></div><div class="blip-label"></div>'
+      html: `${shape}<div class="blip-label"></div>`
         + '<div class="blip-tag"><div class="t1"></div><div class="t2"></div></div>',
       iconSize: [14, 14], iconAnchor: [7, 7],
     });
@@ -1102,7 +1267,6 @@ class FlightradarRadarCard extends HTMLElement {
   // ---- Flight reconciliation (add / update / remove by aircraft_icao_24bit) ----
 
   _reconcileFlights(flights) {
-    const L = LEAF;
     const seen = new Set();
 
     for (const f of flights) {
@@ -1120,7 +1284,7 @@ class FlightradarRadarCard extends HTMLElement {
         let best = null;
         let bestD = 10; // km
         for (const cand of this._aircraft.values()) {
-          if (!cand.anon || seen.has(cand.id)) continue;
+          if (cand.kind !== 'air' || !cand.anon || seen.has(cand.id)) continue;
           const dx = (cand.lon - lon) * KM_PER_DEG_LAT * Math.cos(toRad(lat));
           const dy = (cand.lat - lat) * KM_PER_DEG_LAT;
           const d = Math.hypot(dx, dy);
@@ -1132,26 +1296,7 @@ class FlightradarRadarCard extends HTMLElement {
 
       let ac = this._aircraft.get(id);
       if (!ac) {
-        ac = {
-          id,
-          anon: id.startsWith('anon-'),
-          trail: [],
-          lastSweep: 0,
-          trend: '',
-          dispLat: lat,
-          dispLon: lon,
-          marker: L.marker([lat, lon], { icon: this._makeIcon(), interactive: true }).addTo(this._map),
-        };
-        if (this._config.trail_style === 'dots') {
-          ac.dots = [];
-        } else {
-          ac.poly = L.polyline([[lat, lon]], { color: this._colors.accent, weight: 1.4, opacity: .3 }).addTo(this._map);
-        }
-        ac.marker.on('click', () => {
-          this._selectedId = (this._selectedId === ac.id) ? null : ac.id;
-          this._renderContacts();
-        });
-        this._aircraft.set(id, ac);
+        ac = this._createContact(id, 'air', lat, lon);
         // no ping for the initial batch when the card loads
         if (this._initialSyncDone) this._playPing('contact');
       }
@@ -1165,6 +1310,7 @@ class FlightradarRadarCard extends HTMLElement {
       ac.alt = Number(f.altitude) || 0;
       ac.speedKts = Number(f.ground_speed) || 0;
       ac.heading = Number(f.heading ?? f.track) || 0;
+      ac.track = ac.heading;
       ac.model = field(f.aircraft_model) || field(f.aircraft_code);
       ac.reg = reg;
       ac.airline = field(f.airline_short);
@@ -1179,45 +1325,128 @@ class FlightradarRadarCard extends HTMLElement {
         const climb = ac.alt - prevAlt;
         ac.trend = Math.abs(climb) >= 100 ? (climb > 0 ? '▲' : '▼') : '';
       }
-      ac.lat = lat;
-      ac.lon = lon;
-      // dead-reckoning base: the sweep-frame loop extrapolates from here
-      ac.baseLat = lat;
-      ac.baseLon = lon;
-      ac.baseTime = performance.now();
-      const { x, y } = this._kmOffsets(lat, lon);
-      ac.x = x;
-      ac.y = y;
-
-      const last = ac.trail[ac.trail.length - 1];
-      if (!last || last[0] !== lat || last[1] !== lon) {
-        ac.trail.push([lat, lon]);
-        while (ac.trail.length > this._config.trail_length) ac.trail.shift();
-      }
-
-      if (!this._config.smooth_motion) {
-        ac.dispLat = lat;
-        ac.dispLon = lon;
-        ac.marker.setLatLng([lat, lon]);
-      }
-      if (ac.poly) ac.poly.setLatLngs(ac.trail);
-      if (ac.dots) this._refreshTrailDots(ac);
-      const el = ac.marker.getElement();
-      if (el) {
-        const shape = el.querySelector('.blip-shape');
-        const label = el.querySelector('.blip-label');
-        if (shape) {
-          shape.classList.toggle('heli', !!ac.heli);
-          shape.style.transform = ac.heli ? '' : `rotate(${ac.heading}deg)`;
-        }
-        if (label) label.textContent = ac.callsign;
-      }
+      this._placeContact(ac, lat, lon, true);
     }
 
-    // aircraft that dropped out of the sensor list start lingering; the
-    // sweep-frame loop expires them after linger_time (0 = remove now)
+    this._expireMissing('air', seen);
+    this._renderContacts();
+    this._initialSyncDone = true;
+  }
+
+  _reconcileShips(ships) {
+    const cfg = this._config;
+    const seen = new Set();
+    for (const s of ships) {
+      // the AIS area may be wider than the scope: keep the contacts board to
+      // what is actually on the radar
+      const { x, y } = this._kmOffsets(s.lat, s.lon);
+      if (Math.hypot(x, y) > cfg.radius_km * 1.05) continue;
+      // AIS nav status is often left stale by crews ("moored" while under
+      // way), so trust it only when the ship is also nearly still; a GPS at
+      // rest jitters at a few tenths of a knot, hence a threshold, not 0
+      const stationary = !s.distress
+        && (s.kts < cfg.stationary_speed || (s.navStationary && s.kts < 2));
+      if (stationary && cfg.stationary_ships === 'hide') continue;
+      seen.add(s.id);
+
+      let ac = this._aircraft.get(s.id);
+      if (!ac) {
+        ac = this._createContact(s.id, 'sea', s.lat, s.lon);
+        // a harbour full of moored boats should not ping on every load
+        if (this._initialShipSyncDone && !stationary) this._playPing('contact');
+      }
+      ac.callsign = s.name;
+      ac.mmsi = s.mmsi;
+      ac.speedKts = s.kts;
+      ac.heading = s.heading;
+      ac.track = s.course;
+      ac.stationary = stationary;
+      ac.navText = s.navText;
+      ac.model = s.type;
+      ac.length = s.length;
+      ac.dest = s.dest;
+      ac.photo = s.photo;
+      const wasEmergency = ac.emergency;
+      ac.emergency = s.distress;
+      if (ac.emergency && !wasEmergency && this._initialShipSyncDone) this._playPing('emergency');
+      // a moored ship's GPS wanders: no trail scribble while it is still
+      this._placeContact(ac, s.lat, s.lon, !stationary);
+    }
+
+    this._expireMissing('sea', seen);
+    this._renderContacts();
+    this._initialShipSyncDone = true;
+  }
+
+  _createContact(id, kind, lat, lon) {
+    const L = LEAF;
+    const ac = {
+      id,
+      kind,
+      anon: id.startsWith('anon-'),
+      trail: [],
+      lastSweep: 0,
+      trend: '',
+      dispLat: lat,
+      dispLon: lon,
+      marker: L.marker([lat, lon], { icon: this._makeIcon(kind), interactive: true }).addTo(this._map),
+    };
+    if (this._config.trail_style === 'dots') {
+      ac.dots = [];
+    } else {
+      ac.poly = L.polyline([[lat, lon]], { color: this._colors.accent, weight: 1.4, opacity: .3 }).addTo(this._map);
+    }
+    ac.marker.on('click', () => {
+      this._selectedId = (this._selectedId === ac.id) ? null : ac.id;
+      this._renderContacts();
+    });
+    this._aircraft.set(id, ac);
+    return ac;
+  }
+
+  _placeContact(ac, lat, lon, addTrail) {
+    ac.lat = lat;
+    ac.lon = lon;
+    // dead-reckoning base: the sweep-frame loop extrapolates from here
+    ac.baseLat = lat;
+    ac.baseLon = lon;
+    ac.baseTime = performance.now();
+    const { x, y } = this._kmOffsets(lat, lon);
+    ac.x = x;
+    ac.y = y;
+
+    const last = ac.trail[ac.trail.length - 1];
+    if (addTrail && (!last || last[0] !== lat || last[1] !== lon)) {
+      ac.trail.push([lat, lon]);
+      while (ac.trail.length > this._config.trail_length) ac.trail.shift();
+    }
+
+    if (!this._config.smooth_motion) {
+      ac.dispLat = lat;
+      ac.dispLon = lon;
+      ac.marker.setLatLng([lat, lon]);
+    }
+    if (ac.poly) ac.poly.setLatLngs(ac.trail);
+    if (ac.dots) this._refreshTrailDots(ac);
+    const el = ac.marker.getElement();
+    if (el) {
+      const shape = el.querySelector('.blip-shape');
+      const label = el.querySelector('.blip-label');
+      if (shape) {
+        shape.classList.toggle('heli', !!ac.heli);
+        shape.classList.toggle('moored', !!ac.stationary);
+        shape.style.transform = (ac.heli || ac.stationary) ? '' : `rotate(${ac.heading}deg)`;
+      }
+      if (label) label.textContent = ac.callsign;
+    }
+  }
+
+  // contacts of one kind that dropped out of their feed start lingering; the
+  // sweep-frame loop expires them after linger_time (0 = remove now)
+  _expireMissing(kind, seen) {
     const nowTs = performance.now();
     for (const [id, ac] of this._aircraft) {
+      if (ac.kind !== kind) continue;
       if (seen.has(id)) {
         ac.lostAt = null;
       } else if (!ac.lostAt) {
@@ -1231,9 +1460,6 @@ class FlightradarRadarCard extends HTMLElement {
         if (this._selectedId === id) this._selectedId = null;
       }
     }
-
-    this._renderContacts();
-    this._initialSyncDone = true;
   }
 
   _fmtAge(sec) {
@@ -1257,6 +1483,23 @@ class FlightradarRadarCard extends HTMLElement {
     return this._config.speed_unit === 'kmh' ? 'km/h' : 'kt';
   }
 
+  _fmtCourse(ac) {
+    if (ac.stationary) return '⚓';
+    return `${String(Math.round(ac.track) % 360).padStart(3, '0')}°`;
+  }
+
+  _stationaryText(ac) {
+    return (ac.navText || 'stationary').toUpperCase();
+  }
+
+  _tagText(ac) {
+    if (ac.kind === 'sea') {
+      return ac.stationary ? this._stationaryText(ac)
+        : `${this._fmtSpd(ac.speedKts)}${this._spdUnitLabel()} ${this._fmtCourse(ac)}`;
+    }
+    return `${this._fmtAlt(ac.alt)}${ac.trend} ${this._fmtSpd(ac.speedKts)}${this._spdUnitLabel()}`;
+  }
+
   // ---- Contact list ----
 
   _renderContacts() {
@@ -1264,8 +1507,10 @@ class FlightradarRadarCard extends HTMLElement {
     const countEl = this.shadowRoot.getElementById('contactCount');
     if (!listEl || !countEl) return;
 
+    // emergencies first, anchored/moored ships last, then nearest first
     const sorted = [...this._aircraft.values()].sort(
       (a, b) => (b.emergency ? 1 : 0) - (a.emergency ? 1 : 0)
+        || (a.stationary ? 1 : 0) - (b.stationary ? 1 : 0)
         || Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y)
     );
     listEl.textContent = '';
@@ -1276,12 +1521,12 @@ class FlightradarRadarCard extends HTMLElement {
       btn.className = 'contact-row'
         + (ac.id === this._selectedId ? ' selected' : '')
         + (ac.emergency ? ' emergency' : '')
-        + (ac.lostAt ? ' lost' : '');
+        + ((ac.lostAt || (ac.stationary && this._config.stationary_ships === 'dim')) ? ' lost' : '');
       const main = document.createElement('div');
       main.className = 'contact-main';
       const cells = [
         ['cs', ac.callsign],
-        ['', `${this._fmtAlt(ac.alt)}${ac.trend || ''}`],
+        ['', ac.kind === 'sea' ? this._fmtCourse(ac) : `${this._fmtAlt(ac.alt)}${ac.trend || ''}`],
         ['', this._fmtSpd(ac.speedKts)],
         ['', `${dist.toFixed(0)}km`],
       ];
@@ -1293,11 +1538,19 @@ class FlightradarRadarCard extends HTMLElement {
       }
       btn.appendChild(main);
       if (this._config.show_details) {
-        const route = (ac.origin || ac.dest) ? `${ac.origin || '???'} → ${ac.dest || '???'}` : '';
-        const subLines = [
-          [ac.airline, ac.model].filter(Boolean).join(' · '),
-          [ac.reg, route].filter(Boolean).join(' · '),
-        ].filter(Boolean);
+        let subLines;
+        if (ac.kind === 'sea') {
+          subLines = [
+            [ac.model, ac.length ? `${Math.round(ac.length)}m` : '', ac.stationary ? this._stationaryText(ac) : ''].filter(Boolean).join(' · '),
+            [ac.dest ? `→ ${ac.dest}` : '', `MMSI ${ac.mmsi}`].filter(Boolean).join(' · '),
+          ].filter(Boolean);
+        } else {
+          const route = (ac.origin || ac.dest) ? `${ac.origin || '???'} → ${ac.dest || '???'}` : '';
+          subLines = [
+            [ac.airline, ac.model].filter(Boolean).join(' · '),
+            [ac.reg, route].filter(Boolean).join(' · '),
+          ].filter(Boolean);
+        }
         for (const text of subLines) {
           const sub = document.createElement('div');
           sub.className = 'contact-sub';
@@ -1312,7 +1565,13 @@ class FlightradarRadarCard extends HTMLElement {
       li.appendChild(btn);
       listEl.appendChild(li);
     }
-    countEl.textContent = `${this._aircraft.size} tracked`;
+    if (this._config.entity && this._config.ais_source) {
+      let sea = 0;
+      for (const ac of this._aircraft.values()) if (ac.kind === 'sea') sea++;
+      countEl.textContent = `${this._aircraft.size - sea} air · ${sea} sea`;
+    } else {
+      countEl.textContent = `${this._aircraft.size} tracked`;
+    }
 
     // aircraft photo for the selected contact
     const photoEl = this.shadowRoot.getElementById('contactPhoto');
@@ -1363,8 +1622,9 @@ class FlightradarRadarCard extends HTMLElement {
       // dead reckoning: glide the blip along its track between integration updates
       if (smooth && ac.baseTime != null) {
         const dt = Math.min((now - ac.baseTime) / 1000, 90); // stop extrapolating stale data
-        const dKm = (ac.speedKts * 1.852 / 3600) * dt;
-        const rad = toRad(ac.heading);
+        const kts = ac.stationary ? 0 : ac.speedKts;
+        const dKm = (kts * 1.852 / 3600) * dt;
+        const rad = toRad(ac.track ?? ac.heading);
         const predLat = ac.baseLat + (dKm * Math.cos(rad)) / KM_PER_DEG_LAT;
         const predLon = ac.baseLon + (dKm * Math.sin(rad)) / (KM_PER_DEG_LAT * Math.cos(toRad(this._center.lat)));
         // low-pass toward the prediction so fresh updates ease in instead of jumping
@@ -1386,7 +1646,8 @@ class FlightradarRadarCard extends HTMLElement {
       const brightness = Math.max(0.35, 1 - age / sweepMs);
       const isSelected = ac.id === this._selectedId;
       const fullBright = isSelected || ac.emergency;
-      const lostDim = ac.lostAt ? 0.45 : 1;
+      const lostDim = (ac.lostAt ? 0.45 : 1)
+        * (ac.stationary && cfg.stationary_ships === 'dim' ? 0.5 : 1);
       const el = ac.marker.getElement();
       if (el) {
         const color = ac.emergency ? this._colors.emergency
@@ -1394,7 +1655,8 @@ class FlightradarRadarCard extends HTMLElement {
           : this._colors.accent;
         el.style.setProperty('--blip-color', color);
         el.classList.toggle('selected', isSelected);
-        const inAlertRange = alertKm > 0 && Math.hypot(ac.x, ac.y) < alertKm;
+        // moored boats next to home would otherwise pulse forever
+        const inAlertRange = alertKm > 0 && !ac.stationary && Math.hypot(ac.x, ac.y) < alertKm;
         el.classList.toggle('alert', !ac.lostAt && (ac.emergency || inAlertRange));
         if (inAlertRange && !ac.wasInAlert && !ac.lostAt && this._initialSyncDone) {
           this._playPing('proximity');
@@ -1409,7 +1671,7 @@ class FlightradarRadarCard extends HTMLElement {
         }
         if (label) label.style.opacity = (fullBright ? 1 : Math.max(0.5, brightness)) * lostDim;
         if (isSelected) {
-          const tagText = `${this._fmtAlt(ac.alt)}${ac.trend} ${this._fmtSpd(ac.speedKts)}${this._spdUnitLabel()}`;
+          const tagText = this._tagText(ac);
           if (ac._tag !== tagText) {
             ac._tag = tagText;
             const t1 = el.querySelector('.blip-tag .t1');
@@ -1442,7 +1704,7 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: 'flightradar-radar-card',
   name: 'Flightradar Radar Card',
-  description: 'Round radar scope showing live flights from the FlightRadar24 integration.',
+  description: 'Round radar scope showing live flights from the FlightRadar24 integration, and optionally ships from AIS.',
   preview: false,
 });
 

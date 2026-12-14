@@ -17,6 +17,7 @@ contacts board.
 - [Preparation](#preparation)
 - [Installation](#installation)
 - [Add the card](#add-the-card)
+- [Ships (AIS, optional)](#ships-ais-optional)
 - [Options](#options)
 - [Examples](#examples)
 - [FAQ](#faq)
@@ -36,6 +37,8 @@ contacts board.
   route; click a row or a blip to select — shows an ATC data tag on the scope
   and the aircraft photo in the panel
 - Helicopters drawn as circle glyphs (detected from aircraft type)
+- Optional ships from AIS (e.g. Live Track Ships): hull glyphs turned to
+  their heading, anchored/moored ships drawn as an anchor and dimmed or hidden
 - Privacy-blocked aircraft identified by type (no "BLOCKED" labels) with
   stable anonymous tracks
 - Emergency squawks (7700/7600/7500) paint red, pulse, and sort first
@@ -112,11 +115,46 @@ entity: sensor.flightradar24_current_in_area
 radius_km: 10          # match the radius configured in the FR24 integration
 ```
 
+## Ships (AIS, optional)
+
+The scope can also show ships and boats, read from an AIS integration's
+`geo_location` entities. It is built for
+[Live Track Ships](https://github.com/StrausbergAutomationWorks/LiveTrackShips)
+(free, no key: worldwide via Open Waters AIS, Finland/Baltic via Digitraffic,
+Norway via BarentsWatch, or your own receiver), and also reads the field
+names used by aisstream-based integrations.
+
+1. Install Live Track Ships from the Marketplace and add an area around the
+   water you want to watch (a radius at least as large as the card's
+   `radius_km`).
+2. Add `ais_source` to the card:
+
+```yaml
+type: custom:flightradar-radar-card
+entity: sensor.flightradar24_current_in_area
+radius_km: 20
+ais_source: live_track_ships
+stationary_ships: dim     # show | dim | hide
+```
+
+Leave out `entity` for a ships-only scope. Ships are drawn as hull glyphs
+turned to their heading. Anchored or moored ships are drawn as an anchor: no
+trail, no proximity alert, no new-contact ping, listed last, and dimmed or
+hidden per `stationary_ships`. A ship counts as stationary when it is slower
+than `stationary_speed`, or when it reports itself anchored, moored or aground
+while doing under 2 kn. Buoys, aids to navigation and base stations are left
+out; a distress beacon paints red like an emergency squawk.
+
+**Keep it out of your database.** Home Assistant's recorder writes a row every
+time a ship moves (Live Track Ships measured ~27,000 rows in 30 hours for 43
+ships). The card only needs live state, so excluding them costs it nothing —
+see [the FAQ](#does-this-fill-my-home-assistant-database).
+
 ## Options
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `entity` | — (required) | FR24 "current in area" sensor |
+| `entity` | — (required unless `ais_source` is set) | FR24 "current in area" sensor |
 | `radius_km` | `40` | Scope range; match your FR24 integration radius (not readable from the sensor) |
 | `latitude` / `longitude` | HA home | Scope center |
 | `site_label` | HA location name | Top-left readout text |
@@ -142,6 +180,9 @@ radius_km: 10          # match the radius configured in the FR24 integration
 | `altitude_unit` | `ft` | `ft` \| `m` |
 | `tile_url` | Esri dark-gray | Basemap tile template. Defaults to Esri's dark-gray canvas (no API key). Override to use another provider — e.g. a CARTO template carrying your own `?api_key=…` |
 | `tile_attribution` | `Tiles © Esri` | Attribution text shown on the map for a custom `tile_url` |
+| `ais_source` | — | Show ships: the `source` of the AIS integration's `geo_location` entities, e.g. `live_track_ships`. See [Ships](#ships-ais-optional) |
+| `stationary_ships` | `dim` | `show` \| `dim` \| `hide` — anchored/moored ships |
+| `stationary_speed` | `0.5` | Knots below which a ship counts as stationary (GPS jitter keeps moored ships at a few tenths of a knot, so not 0) |
 | `debug` | `false` | On-screen viewport/size diagnostics |
 
 ## Examples
@@ -217,12 +258,57 @@ red (`STALE …`), the integration has stopped updating — the card is fine but
 its feed is frozen. Reload the FlightRadar24 integration (Settings → Devices
 & Services → ⋮ → Reload) and check the HA logs for `flightradar24` errors.
 
+**No ships show up.**
+With `ais_source` set, the contacts header reads `Contact · Alt/Crs` (or
+`Vessel · Crs` without `entity`) — if it still says `Flight · Alt`, the option
+isn't in the card's config, or the browser runs an older version of the card.
+Next, check Developer tools → States for `geo_location.vessel_*` entities: no
+entities means no Live Track Ships area is set up, or the free AIS sources
+have no receiver near you. Only ships inside the card's `radius_km` are drawn,
+and with `stationary_ships: hide` every moored boat is left out.
+
 **Sound alerts don't play.**
 Browsers block audio until you've interacted with the page. Set
 `sound_alerts` in the config, then tap the speaker icon on the scope once to
 arm it (the setting is remembered, but each page load needs one tap anywhere
 on the card). On dedicated wall tablets, Fully Kiosk Browser has an
 "Autoplay audio" setting that removes the tap requirement entirely.
+
+### Does this fill my Home Assistant database?
+
+The card itself writes nothing. But the recorder stores every change of the
+sensors it reads: the FR24 sensor with its whole `flights` list on each update,
+and a row for every ship movement. The card only needs live state, so you can
+exclude both in `configuration.yaml` (merge into an existing `recorder:` block,
+then restart):
+
+```yaml
+recorder:
+  exclude:
+    entity_globs:
+      - geo_location.vessel_*   # ships from Live Track Ships
+      - sensor.flightradar24_*  # FR24 sensors, incl. the flights list
+    event_types:
+      - live_track_ships_entry
+      - live_track_ships_exit
+      - flightradar24_entry
+      - flightradar24_exit
+```
+
+Automations triggered by these entities and events keep working — the recorder
+only decides what is stored. You lose their history graphs; to keep the
+aircraft-count history, list `sensor.flightradar24_current_in_area` instead of
+the `flightradar24_*` pattern. To remove what is already stored, run once in
+Developer tools → Actions:
+
+```yaml
+action: recorder.purge_entities
+data:
+  entity_globs:
+    - geo_location.vessel_*
+    - sensor.flightradar24_*
+  keep_days: 0
+```
 
 ## Support
 
