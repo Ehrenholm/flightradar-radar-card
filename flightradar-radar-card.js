@@ -1,5 +1,5 @@
 /**
- * flightradar-radar-card v1.4.0
+ * flightradar-radar-card v1.4.1
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map,
@@ -85,7 +85,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.4.0';
+const CARD_VERSION = '1.4.1';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -1604,8 +1604,7 @@ class FlightradarRadarCard extends HTMLElement {
   _destroyMap() {
     for (const ac of this._aircraft.values()) {
       ac.marker.remove();
-      if (ac.poly) ac.poly.remove();
-      if (ac.dots) ac.dots.forEach((d) => d.remove());
+      this._removeTrail(ac);
     }
     this._aircraft.clear();
     // the contacts are gone: make the next hass update redraw them even if
@@ -1653,6 +1652,39 @@ class FlightradarRadarCard extends HTMLElement {
         fillOpacity: 0.06 + 0.3 * ((i + 1) / n),
         interactive: false,
       }).addTo(this._map));
+  }
+
+  // Line trail: the reported positions, oldest faintest, plus a head segment
+  // from the last report to where the blip is drawn now (it glides ahead of
+  // the reports with smooth motion, and would otherwise look detached).
+  _refreshTrailLine(ac) {
+    if (!ac.segs) return;
+    const pts = ac.trail.map(([la, lo]) => [la, lo]);
+    pts.push([ac.dispLat, ac.dispLon]);
+    const n = pts.length - 1;
+    while (ac.segs.length > n) ac.segs.pop().remove();
+    while (ac.segs.length < n) {
+      ac.segs.push(LEAF.polyline([pts[0], pts[0]], {
+        color: ac.kind === 'friend' ? this._colors.friend : this._colors.accent,
+        weight: 1.4, opacity: 0, interactive: false,
+      }).addTo(this._map));
+    }
+    for (let i = 0; i < n; i++) ac.segs[i].setLatLngs([pts[i], pts[i + 1]]);
+    ac._trailBase = null; // restyle on the next frame
+  }
+
+  _styleTrail(ac, base) {
+    if (!ac.segs || ac._trailBase === base) return;
+    ac._trailBase = base;
+    const n = ac.segs.length;
+    ac.segs.forEach((seg, i) => seg.setStyle({ opacity: base * (0.12 + 0.88 * ((i + 1) / n)) }));
+  }
+
+  _removeTrail(ac) {
+    if (ac.segs) ac.segs.forEach((seg) => seg.remove());
+    if (ac.dots) ac.dots.forEach((d) => d.remove());
+    ac.segs = ac.segs ? [] : ac.segs;
+    ac.dots = ac.dots ? [] : ac.dots;
   }
 
   // ---- Flight reconciliation (add / update / remove by aircraft_icao_24bit) ----
@@ -1896,9 +1928,9 @@ class FlightradarRadarCard extends HTMLElement {
     if (this._config.trail_style === 'dots') {
       ac.dots = [];
     } else {
-      ac.poly = L.polyline([[lat, lon]], {
-        color: kind === 'friend' ? this._colors.friend : this._colors.accent, weight: 1.4, opacity: .3,
-      }).addTo(this._map);
+      // one short polyline per segment so the trail can fade with age, the
+      // newest one ending on the blip itself
+      ac.segs = [];
     }
     ac.marker.on('click', () => {
       this._selectedId = (this._selectedId === ac.id) ? null : ac.id;
@@ -1919,7 +1951,23 @@ class FlightradarRadarCard extends HTMLElement {
     ac.x = x;
     ac.y = y;
 
-    const last = ac.trail[ac.trail.length - 1];
+    let last = ac.trail[ac.trail.length - 1];
+    const nowT = performance.now();
+    // a jump the reported speed cannot explain (a position glitch, or a track
+    // picked up again after a long gap) starts a fresh trail instead of
+    // drawing a long straight line across the scope
+    if (last && ac.lastFixAt != null && (ac.kind === 'air' || ac.kind === 'sea')) {
+      const dKm = Math.hypot(
+        (lon - last[1]) * KM_PER_DEG_LAT * Math.cos(toRad(lat)),
+        (lat - last[0]) * KM_PER_DEG_LAT,
+      );
+      const expectedKm = (ac.speedKts || 0) * 1.852 * ((nowT - ac.lastFixAt) / 3600000);
+      if (dKm > 3 + 2.5 * expectedKm) {
+        ac.trail = [];
+        last = null;
+      }
+    }
+    ac.lastFixAt = nowT;
     if (addTrail && (!last || last[0] !== lat || last[1] !== lon)) {
       ac.trail.push([lat, lon]);
       while (ac.trail.length > this._config.trail_length) ac.trail.shift();
@@ -1930,7 +1978,7 @@ class FlightradarRadarCard extends HTMLElement {
       ac.dispLon = lon;
       ac.marker.setLatLng([lat, lon]);
     }
-    if (ac.poly) ac.poly.setLatLngs(ac.trail);
+    if (ac.segs) this._refreshTrailLine(ac);
     if (ac.dots) this._refreshTrailDots(ac);
     const el = ac.marker.getElement();
     if (el) {
@@ -1958,8 +2006,7 @@ class FlightradarRadarCard extends HTMLElement {
       }
       if (ac.lostAt && this._config.linger_time === 0) {
         ac.marker.remove();
-        if (ac.poly) ac.poly.remove();
-        if (ac.dots) ac.dots.forEach((d) => d.remove());
+        this._removeTrail(ac);
         this._aircraft.delete(id);
         if (this._selectedId === id) this._selectedId = null;
       }
@@ -2205,15 +2252,23 @@ class FlightradarRadarCard extends HTMLElement {
           }
         }
       }
-      if (ac.poly) ac.poly.setStyle({ opacity: (isSelected ? 0.6 : 0.25) * lostDim });
+      if (ac.segs && ac.segs.length) {
+        this._styleTrail(ac, (isSelected ? 0.6 : 0.3) * lostDim);
+        // keep the head segment on the gliding blip (a few times a second is
+        // enough — the blip moves under a pixel per frame)
+        if (smooth && ac.trail.length && (!ac._headAt || now - ac._headAt > 150)) {
+          ac._headAt = now;
+          const tail = ac.trail[ac.trail.length - 1];
+          ac.segs[ac.segs.length - 1].setLatLngs([[tail[0], tail[1]], [ac.dispLat, ac.dispLon]]);
+        }
+      }
     }
     this._lastSweepAngle = angle;
 
     if (expired.length) {
       for (const ac of expired) {
         ac.marker.remove();
-        if (ac.poly) ac.poly.remove();
-        if (ac.dots) ac.dots.forEach((d) => d.remove());
+        this._removeTrail(ac);
         this._aircraft.delete(ac.id);
         if (this._selectedId === ac.id) this._selectedId = null;
       }
