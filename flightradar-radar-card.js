@@ -1,8 +1,9 @@
 /**
- * flightradar-radar-card v1.3.0
+ * flightradar-radar-card v1.4.0
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
- * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map.
+ * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map,
+ * optionally with ships (AIS), lightning, friendly blips, wind, sun and moon.
  *
  * Usage (after adding this file as a dashboard resource, type: module):
  *
@@ -51,6 +52,16 @@
  *                            # left out for a ships-only scope
  *   stationary_ships: dim    # optional: show | dim | hide — anchored/moored ships
  *   stationary_speed: 0.5    # optional, knots below which a ship counts as stationary
+ *   lightning_source: blitzortung  # optional, lightning strikes from the Blitzortung
+ *                            # integration's geo_location entities
+ *   lightning_max_age: 30    # optional, minutes a strike stays on the scope (fading)
+ *   friendly_entities:       # optional, your own people/vehicles (person.* or
+ *     - person.me            # device_tracker.* with GPS) as always-lit "friendly" blips
+ *   weather_entity: weather.home  # optional, wind/temperature in the readout and a
+ *                            # wind-direction arrow on the bezel
+ *   show_sun: false          # optional, sun direction on the bezel ring (sun.sun)
+ *   show_moon: false         # optional, moon direction and phase on the bezel ring
+ *                            # (computed in the card, no integration needed)
  *
  * Emergency squawks (7700/7600/7500) always paint red, pulse, and sort first.
  * Helicopters are drawn as circle blips (detected from aircraft code/model).
@@ -74,7 +85,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.3.0';
+const CARD_VERSION = '1.4.0';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -89,6 +100,7 @@ const SPEED_UNITS = ['kts', 'kmh'];
 const ALTITUDE_UNITS = ['ft', 'm'];
 const STATIONARY_MODES = ['show', 'dim', 'hide'];
 const DEFAULT_STATIONARY_SPEED_KTS = 0.5;
+const DEFAULT_LIGHTNING_MAX_AGE_MIN = 30;
 const SOUND_STORAGE_KEY = 'flightradar-radar-card-sound-armed';
 
 const SPEAKER_ON_SVG = '<svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3z"/>'
@@ -99,9 +111,9 @@ const SPEAKER_OFF_SVG = '<svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3z
 const EMERGENCY_SQUAWKS = ['7700', '7600', '7500'];
 
 const THEMES = {
-  green: { accentRgb: '77,255,158', selectedRgb: '255,181,69', text: '#bdf5d6', muted: '#5c8f76', soft: '#7fe9ab', mapHue: '65deg' },
-  amber: { accentRgb: '255,181,69', selectedRgb: '77,255,158', text: '#f5e6c8', muted: '#8f7c5c', soft: '#e9cb7f', mapHue: '350deg' },
-  blue: { accentRgb: '77,181,255', selectedRgb: '255,181,69', text: '#c8ddf5', muted: '#5c7a8f', soft: '#7fc0e9', mapHue: '185deg' },
+  green: { accentRgb: '77,255,158', selectedRgb: '255,181,69', text: '#bdf5d6', muted: '#5c8f76', soft: '#7fe9ab', mapHue: '65deg', friendRgb: '110,200,255', strikeRgb: '255,240,150' },
+  amber: { accentRgb: '255,181,69', selectedRgb: '77,255,158', text: '#f5e6c8', muted: '#8f7c5c', soft: '#e9cb7f', mapHue: '350deg', friendRgb: '110,200,255', strikeRgb: '255,250,215' },
+  blue: { accentRgb: '77,181,255', selectedRgb: '255,181,69', text: '#c8ddf5', muted: '#5c7a8f', soft: '#7fc0e9', mapHue: '185deg', friendRgb: '150,255,205', strikeRgb: '255,240,150' },
 };
 
 // The FR24 integration reports missing values as the literal string 'N/A',
@@ -192,6 +204,8 @@ function parseShip(stateObj) {
     // motion follows course over ground; the glyph points along the bow
     course: course ?? heading ?? 0,
     heading: heading ?? course ?? 0,
+    // no course and no heading: direction unknown — no arrow, no drift
+    courseKnown: course != null || heading != null,
     name: field(a.name) || field(a.friendly_name) || `MMSI ${mmsi}`,
     type,
     dest: field(a.destination),
@@ -204,6 +218,126 @@ function parseShip(stateObj) {
     distress: kind === 'distress_beacon',
   };
 }
+
+// same state objects in the same order = nothing changed (HA keeps unchanged
+// state objects identical by reference across hass updates)
+function sameRefs(prev, list) {
+  return !!prev && prev.length === list.length && list.every((s, i) => s === prev[i]);
+}
+
+const COMPASS_16 = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+
+// weather entities give wind_bearing in degrees, or (some providers) as a
+// compass point
+function parseBearing(v) {
+  const n = num(v);
+  if (n != null) return ((n % 360) + 360) % 360;
+  const i = COMPASS_16.indexOf(String(v || '').toUpperCase());
+  return i >= 0 ? i * 22.5 : null;
+}
+
+function compassPoint(deg) {
+  return COMPASS_16[Math.round(deg / 22.5) % 16];
+}
+
+// Wind and sun live on the bezel ring (the instrument housing), not on the
+// map: the ring widens by RIM_PAD_PX when either is enabled to fit them.
+const RIM_PAD_PX = 8;
+// drawn for the top of the rim, pointing inward (the way the wind blows)
+const WIND_SVG = '<svg viewBox="0 0 16 16"><path d="M8 1 V9" stroke-width="1.8" stroke-linecap="round"/>'
+  + '<path d="M3.5 8 L12.5 8 L8 15 Z"/></svg>';
+// disc with rays — distinct from a (future) moon crescent
+const SUN_SVG = '<svg viewBox="-8 -8 16 16"><circle r="3.3"/>'
+  + [0, 45, 90, 135, 180, 225, 270, 315].map((a) => {
+    const c = Math.cos(a * Math.PI / 180);
+    const n = Math.sin(a * Math.PI / 180);
+    return `<line x1="${(5 * c).toFixed(2)}" y1="${(5 * n).toFixed(2)}" x2="${(7.3 * c).toFixed(2)}" y2="${(7.3 * n).toFixed(2)}"/>`;
+  }).join('') + '</svg>';
+
+// ---- Moon position and phase ----
+// Computed in the card from the date and the scope's centre, so no
+// integration is needed (HA's Moon integration has no position, and only 8
+// named phases). Low-precision lunar theory as used by SunCalc (V. Agafonkin,
+// BSD-2), after Meeus: good to about a degree, plenty for an icon on the rim.
+
+const ASTRO_RAD = Math.PI / 180;
+const ASTRO_E = ASTRO_RAD * 23.4397; // obliquity of the ecliptic
+
+function astroDays(ms) { return ms / 86400000 - 0.5 + 2440588 - 2451545; }
+function astroRa(l, b) { return Math.atan2(Math.sin(l) * Math.cos(ASTRO_E) - Math.tan(b) * Math.sin(ASTRO_E), Math.cos(l)); }
+function astroDec(l, b) { return Math.asin(Math.sin(b) * Math.cos(ASTRO_E) + Math.cos(b) * Math.sin(ASTRO_E) * Math.sin(l)); }
+
+function sunCoords(d) {
+  const M = ASTRO_RAD * (357.5291 + 0.98560028 * d);
+  const C = ASTRO_RAD * (1.9148 * Math.sin(M) + 0.02 * Math.sin(2 * M) + 0.0003 * Math.sin(3 * M));
+  const L = M + C + ASTRO_RAD * 102.9372 + Math.PI;
+  return { ra: astroRa(L, 0), dec: astroDec(L, 0) };
+}
+
+function moonCoords(d) {
+  const L = ASTRO_RAD * (218.316 + 13.176396 * d); // mean longitude
+  const M = ASTRO_RAD * (134.963 + 13.064993 * d); // mean anomaly
+  const F = ASTRO_RAD * (93.272 + 13.229350 * d); // mean distance
+  const l = L + ASTRO_RAD * 6.289 * Math.sin(M);
+  const b = ASTRO_RAD * 5.128 * Math.sin(F);
+  return { ra: astroRa(l, b), dec: astroDec(l, b), dist: 385001 - 20905 * Math.cos(M) };
+}
+
+// position of a body (ra/dec) seen from lat/lon: compass azimuth and
+// altitude in degrees
+function astroHorizon(ms, lat, lon, c) {
+  const d = astroDays(ms);
+  const phi = ASTRO_RAD * lat;
+  const H = ASTRO_RAD * (280.16 + 360.9856235 * d) + ASTRO_RAD * lon - c.ra;
+  let h = Math.asin(Math.sin(phi) * Math.sin(c.dec) + Math.cos(phi) * Math.cos(c.dec) * Math.cos(H));
+  const hr = Math.max(h, 0); // atmospheric refraction lifts it slightly near the horizon
+  h += 0.0002967 / Math.tan(hr + 0.00312536 / (hr + 0.08901179));
+  const az = Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(phi) - Math.tan(c.dec) * Math.cos(phi));
+  return { azimuth: (az / ASTRO_RAD + 180 + 360) % 360, altitude: h / ASTRO_RAD };
+}
+
+function moonPosition(ms, lat, lon) {
+  return astroHorizon(ms, lat, lon, moonCoords(astroDays(ms)));
+}
+
+// fraction lit (0..1) and phase (0 new, .25 first quarter, .5 full, .75 last)
+function moonIllumination(ms) {
+  const d = astroDays(ms);
+  const s = sunCoords(d);
+  const m = moonCoords(d);
+  const sdist = 149598000;
+  const phi = Math.acos(Math.sin(s.dec) * Math.sin(m.dec) + Math.cos(s.dec) * Math.cos(m.dec) * Math.cos(s.ra - m.ra));
+  const inc = Math.atan2(sdist * Math.sin(phi), m.dist - sdist * Math.cos(phi));
+  const angle = Math.atan2(Math.cos(s.dec) * Math.sin(s.ra - m.ra),
+    Math.sin(s.dec) * Math.cos(m.dec) - Math.cos(s.dec) * Math.sin(m.dec) * Math.cos(s.ra - m.ra));
+  return { fraction: (1 + Math.cos(inc)) / 2, phase: 0.5 + 0.5 * inc * (angle < 0 ? -1 : 1) / Math.PI };
+}
+
+function moonPhaseName(phase) {
+  if (phase < 0.03 || phase > 0.97) return 'new moon';
+  if (phase < 0.22) return 'waxing crescent';
+  if (phase < 0.28) return 'first quarter';
+  if (phase < 0.47) return 'waxing gibbous';
+  if (phase < 0.53) return 'full moon';
+  if (phase < 0.72) return 'waning gibbous';
+  if (phase < 0.78) return 'last quarter';
+  return 'waning crescent';
+}
+
+// moon icon shaped by its phase: a faint full disc with the lit part on
+// top. Waxing is lit on the right as seen from the northern hemisphere;
+// waning, or the southern hemisphere, mirrors it.
+function moonSvg(fraction, phase, southern) {
+  const R = 5.5;
+  const k = 1 - 2 * fraction; // terminator x-radius, signed
+  const rx = Math.abs(k) * R;
+  const lit = `M0 ${-R} A${R} ${R} 0 0 1 0 ${R} A${rx.toFixed(2)} ${R} 0 0 ${k > 0 ? 0 : 1} 0 ${-R} Z`;
+  const mirror = (phase > 0.5) !== southern;
+  return `<svg viewBox="-8 -8 16 16"><circle class="moon-dark" r="${R}"/>`
+    + `<path class="moon-lit" d="${lit}"${mirror ? ' transform="scale(-1 1)"' : ''}/></svg>`;
+}
+
+const STRIKE_SVG = '<svg viewBox="0 0 12 12"><path d="M6 0 L7 5 L12 6 L7 7 L6 12 L5 7 L0 6 L5 5 Z"/></svg>';
 
 const SHIP_SVG = '<svg viewBox="0 0 14 14">'
   + '<path class="hull" d="M7 .5 L10.5 4.5 L10.5 13.5 L3.5 13.5 L3.5 4.5 Z"/>'
@@ -276,7 +410,7 @@ const CARD_CSS = `
   .console.contacts-none .panel{ display:none; }
   .radar-col{ display:flex; flex-direction:column; align-items:center; gap:10px; flex:1 1 320px; min-width:0; }
   .readout{
-    display:flex; justify-content:space-between; gap:18px;
+    display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 18px;
     width:min(var(--radar-max, 100%), 100%, var(--radar-fit, 9999px)); font-size:11px; letter-spacing:.08em;
     color:var(--soft); text-transform:uppercase;
   }
@@ -290,15 +424,20 @@ const CARD_CSS = `
     .readout #dataAge.stale{ animation: none; }
   }
 
-  .radar-frame{
+  .radar-wrap{
     position:relative;
     width:min(var(--radar-max, 100%), 100%, var(--radar-fit, 9999px)); aspect-ratio:1/1;
+    padding:var(--rim-pad, 0px);
+  }
+  .radar-frame{
+    position:relative;
+    width:100%; aspect-ratio:1/1;
     border-radius:50%;
     background:#000;
     box-shadow:
       0 0 0 2px #0d1512,
-      0 0 0 12px #101d18,
-      0 0 0 14px #060a08,
+      0 0 0 calc(12px + var(--rim-pad, 0px)) #101d18,
+      0 0 0 calc(14px + var(--rim-pad, 0px)) #060a08,
       inset 0 0 50px rgba(0,0,0,.7),
       0 24px 60px rgba(0,0,0,.65);
     overflow:hidden;
@@ -390,6 +529,46 @@ const CARD_CSS = `
   }
   .blip-shape.ship.moored .hull{ display:none; }
   .blip-shape.ship.moored .anchor{ display:inline; }
+  .blip-shape.friend{
+    width:12px; height:12px; border:2px solid var(--blip-color, var(--green));
+    border-radius:50%;
+    background: radial-gradient(circle, var(--blip-color, var(--green)) 0 1.6px, rgba(0,0,0,.35) 2.2px);
+    transform-origin:50% 50%;
+  }
+  .strike-icon{ pointer-events:none; }
+  .strike{
+    width:12px; height:12px; color:rgb(var(--strike-rgb));
+    filter: drop-shadow(0 0 3px rgb(var(--strike-rgb)));
+  }
+  .strike svg{ display:block; width:12px; height:12px; fill:currentColor; }
+  @media (prefers-reduced-motion: no-preference){
+    .strike.fresh{ animation: strikeFlash 1.6s ease-out; }
+  }
+  @keyframes strikeFlash{
+    0%{ transform:scale(2.8); filter: drop-shadow(0 0 12px #fff) brightness(2.5); }
+    100%{ transform:scale(1); }
+  }
+  .rim{ position:absolute; inset:0; pointer-events:none; }
+  .rim-item{
+    position:absolute; left:50%; top:50%; width:16px; height:16px;
+    pointer-events:auto;
+  }
+  .rim-item[hidden]{ display:none; }
+  .rim-item svg{ display:block; width:16px; height:16px; overflow:visible; }
+  .rim-item.wind{ color:#e2efff; filter:drop-shadow(0 0 2px rgba(226,239,255,.55)); }
+  .rim-item.wind svg{ fill:currentColor; stroke:currentColor; }
+  .rim-item.sun{ color:#ffd23f; filter:drop-shadow(0 0 3px rgba(255,210,63,.7)); }
+  .rim-item.sun svg{ fill:currentColor; stroke:currentColor; stroke-width:1.3; stroke-linecap:round; }
+  .rim-item.sun.below{ color:#8a8468; filter:none; opacity:.55; }
+  .rim-item.moon{ filter:drop-shadow(0 0 3px rgba(223,230,240,.6)); }
+  .rim-item.moon .moon-dark{ fill:rgba(190,200,215,.12); stroke:rgba(223,230,240,.55); stroke-width:.6; }
+  .rim-item.moon .moon-lit{ fill:#dfe6f0; }
+  .rim-item.moon.below{ filter:none; opacity:.45; }
+  .rim-label{
+    position:absolute; left:50%; top:50%; white-space:nowrap;
+    font-size:9px; letter-spacing:.04em; color:#e2efff;
+    text-shadow:0 0 3px rgba(0,0,0,.9);
+  }
   .blip-tag{
     display:none; position:absolute; left:16px; top:-16px;
     padding:2px 6px; white-space:nowrap;
@@ -414,7 +593,7 @@ const CARD_CSS = `
     100%{ transform:scale(1.4); opacity:0; }
   }
   @media (prefers-reduced-motion: no-preference){
-    ha-card.boot .bezel{ animation: bootFade 1.6s ease-out both; }
+    ha-card.boot .bezel, ha-card.boot .rim{ animation: bootFade 1.6s ease-out both; }
     ha-card.boot #map{ animation: bootFade 2.4s ease-out both; }
     ha-card.boot .sweep{ animation: bootFade 2s ease-out both; }
     ha-card.boot .panel, ha-card.boot .readout{ animation: bootFade 1.2s ease-out both; }
@@ -502,6 +681,12 @@ const EDITOR_SCHEMA = [
   { name: 'ais_source', selector: { text: {} } },
   { name: 'stationary_ships', selector: { select: { mode: 'dropdown', options: STATIONARY_MODES.map((v) => ({ value: v, label: v })) } } },
   { name: 'stationary_speed', selector: { number: { min: 0, max: 5, step: 0.1, mode: 'box' } } },
+  { name: 'lightning_source', selector: { text: {} } },
+  { name: 'lightning_max_age', selector: { number: { min: 1, max: 1440, step: 1, mode: 'box' } } },
+  { name: 'friendly_entities', selector: { entity: { multiple: true, domain: ['person', 'device_tracker'] } } },
+  { name: 'weather_entity', selector: { entity: { domain: 'weather' } } },
+  { name: 'show_sun', selector: { boolean: {} } },
+  { name: 'show_moon', selector: { boolean: {} } },
   { name: 'debug', selector: { boolean: {} } },
   { name: 'map_brightness', selector: { number: { min: 0.1, max: 1.5, step: 0.05, mode: 'slider' } } },
   { name: 'sweep_period', selector: { number: { min: 1, max: 20, step: 0.5, mode: 'slider' } } },
@@ -534,6 +719,12 @@ const EDITOR_LABELS = {
   ais_source: 'Ships: AIS source (e.g. live_track_ships, empty = no ships)',
   stationary_ships: 'Anchored/moored ships (show, dim or hide)',
   stationary_speed: 'Ship counts as stationary below (knots)',
+  lightning_source: 'Lightning: source (e.g. blitzortung, empty = off)',
+  lightning_max_age: 'Keep lightning strikes for (minutes)',
+  friendly_entities: 'Friendly blips: people / vehicles to show',
+  weather_entity: 'Weather entity (wind + temperature)',
+  show_sun: 'Show sun direction on the bezel',
+  show_moon: 'Show moon direction and phase on the bezel',
   debug: 'Show size diagnostics (troubleshooting)',
   map_brightness: 'Map brightness',
   sweep_period: 'Sweep period (seconds)',
@@ -570,6 +761,9 @@ const EDITOR_DEFAULTS = {
   altitude_unit: 'ft',
   stationary_ships: 'dim',
   stationary_speed: DEFAULT_STATIONARY_SPEED_KTS,
+  lightning_max_age: DEFAULT_LIGHTNING_MAX_AGE_MIN,
+  show_sun: false,
+  show_moon: false,
 };
 
 class FlightradarRadarCardEditor extends HTMLElement {
@@ -645,7 +839,9 @@ class FlightradarRadarCard extends HTMLElement {
       accent: `rgb(${THEMES.green.accentRgb})`,
       selected: `rgb(${THEMES.green.selectedRgb})`,
       emergency: '#ff5a5a',
+      friend: `rgb(${THEMES.green.friendRgb})`,
     };
+    this._strikes = new Map(); // geo_location entity id -> { time, dist, marker }
   }
 
   // ---- Lovelace API ----
@@ -665,8 +861,10 @@ class FlightradarRadarCard extends HTMLElement {
   }
 
   setConfig(config) {
-    if (!config || (!config.entity && !config.ais_source)) {
-      throw new Error('flightradar-radar-card: "entity" is required (e.g. sensor.flightradar24_current_in_area), or "ais_source" for a ships-only scope');
+    const friends = config && config.friendly_entities;
+    if (!config || (!config.entity && !config.ais_source && !config.lightning_source
+      && !(Array.isArray(friends) ? friends.length : friends))) {
+      throw new Error('flightradar-radar-card: "entity" is required (e.g. sensor.flightradar24_current_in_area), or at least one of "ais_source", "lightning_source", "friendly_entities"');
     }
     if (config.radius_km != null && !(Number(config.radius_km) > 0)) {
       throw new Error('flightradar-radar-card: "radius_km" must be a positive number');
@@ -723,6 +921,12 @@ class FlightradarRadarCard extends HTMLElement {
       ais_source: config.ais_source ? String(config.ais_source).trim() : '',
       stationary_ships: config.stationary_ships || 'dim',
       stationary_speed: Number(config.stationary_speed) >= 0 ? Number(config.stationary_speed) : DEFAULT_STATIONARY_SPEED_KTS,
+      lightning_source: config.lightning_source ? String(config.lightning_source).trim() : '',
+      lightning_max_age: Number(config.lightning_max_age) > 0 ? Number(config.lightning_max_age) : DEFAULT_LIGHTNING_MAX_AGE_MIN,
+      friendly_entities: (Array.isArray(friends) ? friends : (friends ? [friends] : [])).map(String),
+      weather_entity: config.weather_entity ? String(config.weather_entity) : '',
+      show_sun: config.show_sun === true,
+      show_moon: config.show_moon === true,
     };
     this._sweepMs = this._config.sweep_period * 1000;
     this._applyConfigStyles();
@@ -740,8 +944,11 @@ class FlightradarRadarCard extends HTMLElement {
       accent: `rgb(${th.accentRgb})`,
       selected: `rgb(${th.selectedRgb})`,
       emergency: '#ff5a5a',
+      friend: `rgb(${th.friendRgb})`,
     };
     this.style.setProperty('--accent-rgb', th.accentRgb);
+    this.style.setProperty('--friend-rgb', th.friendRgb);
+    this.style.setProperty('--strike-rgb', th.strikeRgb);
     this.style.setProperty('--selected-rgb', th.selectedRgb);
     this.style.setProperty('--text', th.text);
     this.style.setProperty('--muted', th.muted);
@@ -749,6 +956,11 @@ class FlightradarRadarCard extends HTMLElement {
     this.style.setProperty('--map-hue', th.mapHue);
     this.style.setProperty('--sweep-period', `${this._sweepMs}ms`);
     this.style.setProperty('--map-brightness', String(cfg.map_brightness));
+    if (this._rimEnabled()) {
+      this.style.setProperty('--rim-pad', `${RIM_PAD_PX}px`);
+    } else {
+      this.style.removeProperty('--rim-pad');
+    }
     if (cfg.max_diameter) {
       this.style.setProperty('--radar-max', `${cfg.max_diameter}px`);
     } else {
@@ -762,11 +974,15 @@ class FlightradarRadarCard extends HTMLElement {
     const headId = this.shadowRoot && this.shadowRoot.getElementById('headId');
     const headAlt = this.shadowRoot && this.shadowRoot.getElementById('headAlt');
     if (headId && headAlt) {
-      // ships have no altitude: that column shows their course instead
+      // ships have no altitude: that column shows their course instead, and
+      // friendly blips show where they are (home / away / zone)
       const air = !!cfg.entity;
       const sea = !!cfg.ais_source;
-      headId.textContent = air && sea ? 'Contact' : (sea ? 'Vessel' : 'Flight');
-      headAlt.textContent = air && sea ? 'Alt/Crs' : (sea ? 'Crs' : 'Alt');
+      const own = cfg.friendly_entities.length > 0;
+      const mixed = (air ? 1 : 0) + (sea ? 1 : 0) + (own ? 1 : 0) > 1;
+      headId.textContent = mixed ? 'Contact' : (sea ? 'Vessel' : (own ? 'Name' : 'Flight'));
+      headAlt.textContent = air && sea ? 'Alt/Crs'
+        : air ? 'Alt' : sea ? 'Crs' : own ? 'Where' : 'Alt';
     }
     // bezel content depends on radius (ring labels) — rebuild it when config changes
     if (this.shadowRoot && this.shadowRoot.getElementById('bezel')) {
@@ -807,7 +1023,7 @@ class FlightradarRadarCard extends HTMLElement {
     const mode = this._config.sound_alerts;
     if (mode === 'none') return;
     if (kind === 'contact' && mode !== 'new_contact' && mode !== 'all') return;
-    if (kind === 'proximity' && mode !== 'proximity' && mode !== 'all') return;
+    if ((kind === 'proximity' || kind === 'thunder') && mode !== 'proximity' && mode !== 'all') return;
     // emergency plays in every non-'none' mode
     const ctx = this._ensureAudio();
     if (!ctx) return;
@@ -817,6 +1033,11 @@ class FlightradarRadarCard extends HTMLElement {
     } else if (kind === 'proximity') {
       this._playTone(1400, 900, 0.18);
       this._playTone(1400, 900, 0.18, 0.24);
+    } else if (kind === 'thunder') {
+      // low rumble; laptop/tablet speakers roll off below ~150 Hz, so it
+      // starts higher than real thunder
+      this._playTone(260, 55, 1.2, 0, 0.3, 'triangle');
+      this._playTone(150, 40, 1.5, 0.12, 0.18, 'sawtooth');
     } else if (kind === 'emergency') {
       this._playTone(950, 940, 0.16, 0, 0.22, 'triangle');
       this._playTone(640, 630, 0.16, 0.2, 0.22, 'triangle');
@@ -866,7 +1087,15 @@ class FlightradarRadarCard extends HTMLElement {
 
     this._tryInitMap();
     if (this._config.entity) this._ingestFlights(hass);
-    if (this._config.ais_source) this._ingestShips(hass);
+    this._ingestOverlays(hass);
+  }
+
+  // everything besides FR24: ships, lightning, friendly blips, weather/sun
+  _ingestOverlays(hass) {
+    const cfg = this._config;
+    if (cfg.ais_source || cfg.lightning_source) this._ingestGeo(hass);
+    if (cfg.friendly_entities.length) this._ingestFriends(hass);
+    if (cfg.weather_entity || cfg.show_sun) this._updateEnv(hass);
   }
 
   _ingestFlights(hass) {
@@ -895,25 +1124,161 @@ class FlightradarRadarCard extends HTMLElement {
     }
   }
 
-  // Ships: every geo_location entity whose `source` matches ais_source. hass is
-  // replaced on any state change in HA, so this runs often — but it is only a
-  // prefix check over entity ids, and the reconcile is skipped unless one of
-  // the matched state objects actually changed (HA keeps unchanged ones
-  // identical by reference).
-  _ingestShips(hass) {
+  // Ships and lightning: geo_location entities picked by their `source`. hass
+  // is replaced on any state change in HA, so this runs often — but it is one
+  // prefix check over entity ids, and each reconcile is skipped unless one of
+  // its matched state objects actually changed.
+  _ingestGeo(hass) {
     if (!this._map) return; // _tryInitMap calls back here once the map exists
-    const src = this._config.ais_source;
+    const shipSrc = this._config.ais_source;
+    const strikeSrc = this._config.lightning_source;
     const states = hass.states;
-    const list = [];
+    const ships = [];
+    const strikes = [];
     for (const id in states) {
       if (!id.startsWith('geo_location.')) continue;
       const s = states[id];
-      if (s.attributes && s.attributes.source === src) list.push(s);
+      const src = s.attributes && s.attributes.source;
+      if (!src) continue;
+      if (src === shipSrc) ships.push(s);
+      else if (src === strikeSrc) strikes.push(s);
     }
-    const prev = this._lastShipStates;
-    if (prev && prev.length === list.length && list.every((s, i) => s === prev[i])) return;
-    this._lastShipStates = list;
-    this._reconcileShips(list.map(parseShip).filter(Boolean));
+    if (shipSrc && !sameRefs(this._lastShipStates, ships)) {
+      this._lastShipStates = ships;
+      this._reconcileShips(ships.map(parseShip).filter(Boolean));
+    }
+    if (strikeSrc && !sameRefs(this._lastStrikeStates, strikes)) {
+      this._lastStrikeStates = strikes;
+      this._reconcileStrikes(strikes);
+    }
+  }
+
+  _ingestFriends(hass) {
+    if (!this._map) return;
+    const list = this._config.friendly_entities.map((id) => hass.states[id]).filter(Boolean);
+    if (sameRefs(this._lastFriendStates, list)) return;
+    this._lastFriendStates = list;
+    this._reconcileFriends(list);
+  }
+
+  // ---- Weather and sun on the bezel ----
+
+  _updateEnv(hass) {
+    const cfg = this._config;
+    const root = this.shadowRoot;
+    if (!cfg || !root || !hass) return;
+    const w = cfg.weather_entity ? hass.states[cfg.weather_entity] : null;
+    const sun = cfg.show_sun ? hass.states['sun.sun'] : null;
+    if (w === this._lastWeather && sun === this._lastSun && !this._envDirty) return;
+    this._lastWeather = w;
+    this._lastSun = sun;
+    this._envDirty = false;
+
+    let bearing = null;
+    let windLabel = '';
+    const wrap = root.getElementById('wxWrap');
+    const out = root.getElementById('wxReadout');
+    if (w && wrap && out) {
+      const a = w.attributes || {};
+      const temp = num(a.temperature);
+      const ws = num(a.wind_speed);
+      bearing = parseBearing(a.wind_bearing);
+      const parts = [];
+      if (temp != null) parts.push(`${Math.round(temp)}${a.temperature_unit || '°'}`);
+      if (ws != null) {
+        windLabel = `${ws < 10 ? Math.round(ws * 10) / 10 : Math.round(ws)}${a.wind_speed_unit ? ` ${a.wind_speed_unit}` : ''}`;
+        parts.push(`${ws < 10 ? Math.round(ws * 10) / 10 : Math.round(ws)}${a.wind_speed_unit ? ` ${a.wind_speed_unit}` : ''}`
+          + (bearing != null ? ` ${compassPoint(bearing)}` : ''));
+      }
+      out.textContent = parts.join(' ') || '—';
+      wrap.hidden = false;
+    } else if (wrap) {
+      wrap.hidden = true;
+    }
+    // the arrow sits on the rim where the wind comes FROM, pointing inward
+    this._rimWind = bearing == null ? null : {
+      deg: bearing,
+      label: windLabel,
+      title: `Wind from ${compassPoint(bearing)} (${Math.round(bearing)}°)${windLabel ? `, ${windLabel}` : ''}`,
+    };
+    const az = sun ? num(sun.attributes.azimuth) : null;
+    const elev = sun ? num(sun.attributes.elevation) : null;
+    this._rimSun = az == null ? null : {
+      deg: az,
+      below: (elev ?? 0) < 0,
+      title: `Sun ${compassPoint(az)} (${Math.round(az)}°), ${elev != null ? `${Math.round(elev)}° ${elev < 0 ? 'below' : 'above'} the horizon` : ''}`,
+    };
+    this._layoutRim();
+  }
+
+  // Wind and sun sit at their bearing on the middle of the bezel ring; their
+  // radius depends on the scope's pixel size, so this also runs on resize.
+  _layoutRim() {
+    const root = this.shadowRoot;
+    const frame = root && root.getElementById('frame');
+    if (!frame) return;
+    const pad = this._rimEnabled() ? RIM_PAD_PX : 0;
+    const r = frame.offsetWidth / 2 + 7 + pad / 2;
+    const place = (el, item) => {
+      if (!el) return;
+      el.hidden = !item;
+      if (!item) return;
+      el.style.transform = `translate(-50%, -50%) rotate(${item.deg}deg) translateY(${-r}px)`;
+      el.title = item.title;
+      el.classList.toggle('below', !!item.below);
+      // the moon's lit side must not turn with its position on the ring
+      const svg = el.querySelector('svg');
+      if (item.upright && svg) svg.style.transform = `rotate(${-item.deg}deg)`;
+      const label = el.querySelector('.rim-label');
+      if (label) {
+        label.textContent = item.label || '';
+        // beside the icon along the ring (clockwise), kept upright; the gap
+        // grows with the label's extent along the ring at this angle
+        const t = toRad(item.deg);
+        const gap = 11 + Math.abs(Math.cos(t)) * label.offsetWidth / 2 + Math.abs(Math.sin(t)) * label.offsetHeight / 2;
+        label.style.transform = `translate(-50%, -50%) translateX(${gap}px) rotate(${-item.deg}deg)`;
+      }
+    };
+    place(root.getElementById('rimWind'), this._rimWind);
+    place(root.getElementById('rimSun'), this._rimSun);
+    place(root.getElementById('rimMoon'), this._rimMoon);
+  }
+
+  _rimEnabled() {
+    const cfg = this._config;
+    return !!cfg && !!(cfg.weather_entity || cfg.show_sun || cfg.show_moon);
+  }
+
+  // the moon moves ~0.25°/min across the sky: recomputed once a minute from
+  // the clock tick (and right away when the config changes)
+  _updateMoon(force) {
+    const cfg = this._config;
+    const now = Date.now();
+    if (!cfg || !cfg.show_moon) {
+      if (this._rimMoon) { this._rimMoon = null; this._layoutRim(); }
+      return;
+    }
+    if (!force && this._moonAt && now - this._moonAt < 60000) return;
+    const center = this._center || this._resolveCenter();
+    if (!center) return;
+    this._moonAt = now;
+    const pos = moonPosition(now, center.lat, center.lon);
+    const il = moonIllumination(now);
+    const el = this.shadowRoot && this.shadowRoot.getElementById('rimMoon');
+    const pct = Math.round(il.fraction * 100);
+    const key = `${pct}|${il.phase > 0.5}|${center.lat < 0}`;
+    if (el && el._moonKey !== key) {
+      el._moonKey = key;
+      el.innerHTML = moonSvg(il.fraction, il.phase, center.lat < 0);
+    }
+    this._rimMoon = {
+      deg: pos.azimuth,
+      upright: true,
+      below: pos.altitude < 0,
+      title: `Moon ${compassPoint(pos.azimuth)} (${Math.round(pos.azimuth)}°), ${Math.round(pos.altitude)}° `
+        + `${pos.altitude < 0 ? 'below the horizon' : 'up'} — ${moonPhaseName(il.phase)}, ${pct}% lit`,
+    };
+    this._layoutRim();
   }
 
   get hass() { return this._hass; }
@@ -951,10 +1316,13 @@ class FlightradarRadarCard extends HTMLElement {
         // some Android WebViews deliver resize events unreliably — re-measure
         // on the clock tick so the height fit always converges
         this._updateFitHeight();
+        this._updateStrikes();
+        this._updateMoon();
         const ageEl = this.shadowRoot.getElementById('dataAge');
         if (ageEl) {
           const wrap = this.shadowRoot.getElementById('dataAgeWrap');
-          const enabled = this._config && this._config.stale_after > 0;
+          // the age describes the FR24 sensor only
+          const enabled = this._config && this._config.entity && this._config.stale_after > 0;
           wrap.hidden = !enabled;
           if (enabled && this._lastDataTs) {
             const age = Math.max(0, Math.round((Date.now() - this._lastDataTs) / 1000));
@@ -1023,17 +1391,26 @@ class FlightradarRadarCard extends HTMLElement {
             <span>SITE <b id="siteReadout">—</b></span>
             <span>RANGE <b id="rangeReadout">—</b></span>
             <span id="dataAgeWrap" hidden>DATA <b id="dataAge">—</b></span>
+            <span id="strikeWrap" hidden>⚡ <b id="strikeReadout">—</b></span>
+            <span id="wxWrap" hidden>WX <b id="wxReadout">—</b></span>
             <span id="clock">--:--:--</span>
             <button class="sound-toggle" id="soundToggle" hidden></button>
           </div>
           <div class="readout" id="debugReadout" hidden></div>
-          <div class="radar-frame" id="frame">
-            <div id="map"></div>
-            <div class="radar-tint"></div>
-            <div class="sweep"></div>
-            <svg class="bezel" id="bezel" viewBox="0 0 100 100"></svg>
-            <div class="scanlines"></div>
-            <div class="vignette"></div>
+          <div class="radar-wrap">
+            <div class="radar-frame" id="frame">
+              <div id="map"></div>
+              <div class="radar-tint"></div>
+              <div class="sweep"></div>
+              <svg class="bezel" id="bezel" viewBox="0 0 100 100"></svg>
+              <div class="scanlines"></div>
+              <div class="vignette"></div>
+            </div>
+            <div class="rim">
+              <div class="rim-item wind" id="rimWind" hidden>${WIND_SVG}<span class="rim-label"></span></div>
+              <div class="rim-item sun" id="rimSun" hidden>${SUN_SVG}</div>
+              <div class="rim-item moon" id="rimMoon" hidden></div>
+            </div>
           </div>
         </div>
         <div class="panel">
@@ -1118,6 +1495,10 @@ class FlightradarRadarCard extends HTMLElement {
         bezel.appendChild(t);
       });
     }
+    // the bezel is rebuilt on config changes, which may switch wind/sun/moon
+    this._envDirty = true;
+    this._updateMoon(true);
+    if (this._hass && this._config) this._updateEnv(this._hass);
   }
 
   _showWarning(msg) {
@@ -1204,6 +1585,7 @@ class FlightradarRadarCard extends HTMLElement {
     if (!this._resizeObserver) {
       this._resizeObserver = new ResizeObserver(() => {
         this._updateFitHeight();
+        this._layoutRim();
         if (!this._map) return;
         this._map.invalidateSize();
         if (this._homeBounds) this._map.fitBounds(this._homeBounds, { animate: false });
@@ -1216,7 +1598,7 @@ class FlightradarRadarCard extends HTMLElement {
       this._pendingFlights = null;
       this._reconcileFlights(flights);
     }
-    if (this._hass && this._config.ais_source) this._ingestShips(this._hass);
+    if (this._hass) this._ingestOverlays(this._hass);
   }
 
   _destroyMap() {
@@ -1231,6 +1613,13 @@ class FlightradarRadarCard extends HTMLElement {
     this._lastStateObj = null;
     this._lastShipStates = null;
     this._initialShipSyncDone = false;
+    for (const st of this._strikes.values()) st.marker.remove();
+    this._strikes.clear();
+    this._lastStrikeStates = null;
+    this._initialStrikeSyncDone = false;
+    this._lastFriendStates = null;
+    // with only lightning configured nothing else redraws the (now empty) board
+    if (this._config) this._renderContacts();
     if (this._resizeObserver) { this._resizeObserver.disconnect(); this._resizeObserver = null; }
     if (this._map) { this._map.remove(); this._map = null; }
     this._boundary = null;
@@ -1243,7 +1632,9 @@ class FlightradarRadarCard extends HTMLElement {
   }
 
   _makeIcon(kind) {
-    const shape = kind === 'sea' ? `<div class="blip-shape ship">${SHIP_SVG}</div>` : '<div class="blip-shape"></div>';
+    const shape = kind === 'sea' ? `<div class="blip-shape ship">${SHIP_SVG}</div>`
+      : kind === 'friend' ? '<div class="blip-shape friend"></div>'
+      : '<div class="blip-shape"></div>';
     return LEAF.divIcon({
       className: 'blip-icon',
       html: `${shape}<div class="blip-label"></div>`
@@ -1258,7 +1649,7 @@ class FlightradarRadarCard extends HTMLElement {
     // skip the last point — that's the aircraft's current position
     ac.dots = ac.trail.slice(0, -1).map(([la, lo], i) =>
       LEAF.circleMarker([la, lo], {
-        radius: 1.6, stroke: false, fillColor: this._colors.accent,
+        radius: 1.6, stroke: false, fillColor: ac.kind === 'friend' ? this._colors.friend : this._colors.accent,
         fillOpacity: 0.06 + 0.3 * ((i + 1) / n),
         interactive: false,
       }).addTo(this._map));
@@ -1361,6 +1752,7 @@ class FlightradarRadarCard extends HTMLElement {
       ac.heading = s.heading;
       ac.track = s.course;
       ac.stationary = stationary;
+      ac.fixed = !s.courseKnown;
       ac.navText = s.navText;
       ac.model = s.type;
       ac.length = s.length;
@@ -1376,6 +1768,116 @@ class FlightradarRadarCard extends HTMLElement {
     this._expireMissing('sea', seen);
     this._renderContacts();
     this._initialShipSyncDone = true;
+  }
+
+  // Lightning strikes are not contacts: no list rows, no selection. They flash
+  // in, then fade over lightning_max_age (see _updateStrikes on the clock tick).
+  _reconcileStrikes(states) {
+    const cfg = this._config;
+    const now = Date.now();
+    const maxAgeMs = cfg.lightning_max_age * 60000;
+    const seen = new Set();
+    let nearNew = false;
+    for (const s of states) {
+      const a = s.attributes || {};
+      const lat = num(a.latitude);
+      const lon = num(a.longitude);
+      if (lat == null || lon == null) continue;
+      const { x, y } = this._kmOffsets(lat, lon);
+      const dist = Math.hypot(x, y);
+      if (dist > cfg.radius_km * 1.05) continue;
+      let st = this._strikes.get(s.entity_id);
+      if (!st) {
+        const time = Date.parse(a.publication_date) || now;
+        if (now - time > maxAgeMs) continue;
+        // only strikes that land while the card is open flash and rumble, not
+        // the backlog present when it loads
+        const fresh = this._initialStrikeSyncDone && now - time < 120000;
+        const marker = LEAF.marker([lat, lon], {
+          icon: LEAF.divIcon({
+            className: 'strike-icon',
+            html: `<div class="strike${fresh ? ' fresh' : ''}">${STRIKE_SVG}</div>`,
+            iconSize: [12, 12], iconAnchor: [6, 6],
+          }),
+          interactive: false, keyboard: false,
+        }).addTo(this._map);
+        st = { time, dist, marker };
+        this._strikes.set(s.entity_id, st);
+        if (fresh && cfg.alert_distance_km > 0 && dist < cfg.alert_distance_km) nearNew = true;
+      }
+      seen.add(s.entity_id);
+    }
+    for (const [id, st] of this._strikes) {
+      if (!seen.has(id)) {
+        st.marker.remove();
+        this._strikes.delete(id);
+      }
+    }
+    if (nearNew) this._playPing('thunder');
+    this._initialStrikeSyncDone = true;
+    this._updateStrikes();
+  }
+
+  _updateStrikes() {
+    const cfg = this._config;
+    const wrap = this.shadowRoot && this.shadowRoot.getElementById('strikeWrap');
+    if (!cfg || !cfg.lightning_source) {
+      if (wrap) wrap.hidden = true;
+      return;
+    }
+    const now = Date.now();
+    const maxAgeMs = cfg.lightning_max_age * 60000;
+    let count = 0;
+    let nearest = Infinity;
+    for (const [id, st] of this._strikes) {
+      const age = now - st.time;
+      if (age > maxAgeMs) {
+        st.marker.remove();
+        this._strikes.delete(id);
+        continue;
+      }
+      count++;
+      nearest = Math.min(nearest, st.dist);
+      const el = st.marker.getElement();
+      if (el) el.style.opacity = String(0.2 + 0.8 * (1 - age / maxAgeMs));
+    }
+    if (wrap) {
+      wrap.hidden = count === 0;
+      const out = this.shadowRoot.getElementById('strikeReadout');
+      if (out && count) out.textContent = `${count} · ${nearest.toFixed(0)} KM`;
+    }
+  }
+
+  // Friendly blips: your own people and vehicles (person / device_tracker with
+  // GPS). Always lit, never alarm, no dead reckoning — phones report at
+  // irregular intervals, so extrapolating would drift.
+  _reconcileFriends(states) {
+    const cfg = this._config;
+    const seen = new Set();
+    for (const s of states) {
+      const a = s.attributes || {};
+      const lat = num(a.latitude);
+      const lon = num(a.longitude);
+      if (lat == null || lon == null) continue; // e.g. router-based trackers
+      const { x, y } = this._kmOffsets(lat, lon);
+      if (Math.hypot(x, y) > cfg.radius_km * 1.05) continue;
+      const id = `own-${s.entity_id}`;
+      seen.add(id);
+      const ac = this._aircraft.get(id) || this._createContact(id, 'friend', lat, lon);
+      ac.callsign = (field(a.friendly_name) || s.entity_id.split('.')[1]).toUpperCase();
+      ac.fixed = true;
+      const mps = num(a.speed); // companion app: m/s, -1 when unknown
+      ac.speedKts = mps != null && mps > 0 ? mps * 1.943844 : 0;
+      ac.heading = 0;
+      ac.track = 0;
+      ac.where = s.state === 'home' ? 'HOME' : s.state === 'not_home' ? 'AWAY' : String(s.state).toUpperCase();
+      ac.accuracy = num(a.gps_accuracy);
+      ac.seenAt = s.last_updated;
+      ac.photo = field(a.entity_picture);
+      this._placeContact(ac, lat, lon, true);
+    }
+    this._expireMissing('friend', seen);
+    this._renderContacts();
   }
 
   _createContact(id, kind, lat, lon) {
@@ -1394,7 +1896,9 @@ class FlightradarRadarCard extends HTMLElement {
     if (this._config.trail_style === 'dots') {
       ac.dots = [];
     } else {
-      ac.poly = L.polyline([[lat, lon]], { color: this._colors.accent, weight: 1.4, opacity: .3 }).addTo(this._map);
+      ac.poly = L.polyline([[lat, lon]], {
+        color: kind === 'friend' ? this._colors.friend : this._colors.accent, weight: 1.4, opacity: .3,
+      }).addTo(this._map);
     }
     ac.marker.on('click', () => {
       this._selectedId = (this._selectedId === ac.id) ? null : ac.id;
@@ -1435,7 +1939,7 @@ class FlightradarRadarCard extends HTMLElement {
       if (shape) {
         shape.classList.toggle('heli', !!ac.heli);
         shape.classList.toggle('moored', !!ac.stationary);
-        shape.style.transform = (ac.heli || ac.stationary) ? '' : `rotate(${ac.heading}deg)`;
+        shape.style.transform = (ac.heli || ac.stationary || ac.fixed) ? '' : `rotate(${ac.heading}deg)`;
       }
       if (label) label.textContent = ac.callsign;
     }
@@ -1485,6 +1989,7 @@ class FlightradarRadarCard extends HTMLElement {
 
   _fmtCourse(ac) {
     if (ac.stationary) return '⚓';
+    if (ac.fixed) return '—';
     return `${String(Math.round(ac.track) % 360).padStart(3, '0')}°`;
   }
 
@@ -1493,6 +1998,9 @@ class FlightradarRadarCard extends HTMLElement {
   }
 
   _tagText(ac) {
+    if (ac.kind === 'friend') {
+      return ac.speedKts ? `${ac.where} ${this._fmtSpd(ac.speedKts)}${this._spdUnitLabel()}` : ac.where;
+    }
     if (ac.kind === 'sea') {
       return ac.stationary ? this._stationaryText(ac)
         : `${this._fmtSpd(ac.speedKts)}${this._spdUnitLabel()} ${this._fmtCourse(ac)}`;
@@ -1507,9 +2015,11 @@ class FlightradarRadarCard extends HTMLElement {
     const countEl = this.shadowRoot.getElementById('contactCount');
     if (!listEl || !countEl) return;
 
-    // emergencies first, anchored/moored ships last, then nearest first
+    // emergencies first, then your own people, anchored/moored ships last,
+    // nearest first within each group
     const sorted = [...this._aircraft.values()].sort(
       (a, b) => (b.emergency ? 1 : 0) - (a.emergency ? 1 : 0)
+        || (b.kind === 'friend' ? 1 : 0) - (a.kind === 'friend' ? 1 : 0)
         || (a.stationary ? 1 : 0) - (b.stationary ? 1 : 0)
         || Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y)
     );
@@ -1526,8 +2036,10 @@ class FlightradarRadarCard extends HTMLElement {
       main.className = 'contact-main';
       const cells = [
         ['cs', ac.callsign],
-        ['', ac.kind === 'sea' ? this._fmtCourse(ac) : `${this._fmtAlt(ac.alt)}${ac.trend || ''}`],
-        ['', this._fmtSpd(ac.speedKts)],
+        ['', ac.kind === 'sea' ? this._fmtCourse(ac)
+          : ac.kind === 'friend' ? ac.where.slice(0, 7)
+          : `${this._fmtAlt(ac.alt)}${ac.trend || ''}`],
+        ['', ac.kind === 'friend' && !ac.speedKts ? '—' : this._fmtSpd(ac.speedKts)],
         ['', `${dist.toFixed(0)}km`],
       ];
       for (const [cls, text] of cells) {
@@ -1539,7 +2051,13 @@ class FlightradarRadarCard extends HTMLElement {
       btn.appendChild(main);
       if (this._config.show_details) {
         let subLines;
-        if (ac.kind === 'sea') {
+        if (ac.kind === 'friend') {
+          const seen = ac.seenAt ? new Date(ac.seenAt).toTimeString().substring(0, 5) : '';
+          subLines = [
+            [ac.where.length > 7 ? ac.where : '', seen ? `seen ${seen}` : '',
+              ac.accuracy != null ? `±${Math.round(ac.accuracy)} m` : ''].filter(Boolean).join(' · '),
+          ].filter(Boolean);
+        } else if (ac.kind === 'sea') {
           subLines = [
             [ac.model, ac.length ? `${Math.round(ac.length)}m` : '', ac.stationary ? this._stationaryText(ac) : ''].filter(Boolean).join(' · '),
             [ac.dest ? `→ ${ac.dest}` : '', `MMSI ${ac.mmsi}`].filter(Boolean).join(' · '),
@@ -1565,10 +2083,13 @@ class FlightradarRadarCard extends HTMLElement {
       li.appendChild(btn);
       listEl.appendChild(li);
     }
-    if (this._config.entity && this._config.ais_source) {
-      let sea = 0;
-      for (const ac of this._aircraft.values()) if (ac.kind === 'sea') sea++;
-      countEl.textContent = `${this._aircraft.size - sea} air · ${sea} sea`;
+    const cfg = this._config;
+    const kinds = [['air', !!cfg.entity], ['sea', !!cfg.ais_source], ['own', cfg.friendly_entities.length > 0]]
+      .filter(([, on]) => on).map(([k]) => k);
+    if (kinds.length > 1) {
+      const n = { air: 0, sea: 0, own: 0 };
+      for (const ac of this._aircraft.values()) n[ac.kind === 'friend' ? 'own' : ac.kind]++;
+      countEl.textContent = kinds.map((k) => `${n[k]} ${k}`).join(' · ');
     } else {
       countEl.textContent = `${this._aircraft.size} tracked`;
     }
@@ -1622,7 +2143,7 @@ class FlightradarRadarCard extends HTMLElement {
       // dead reckoning: glide the blip along its track between integration updates
       if (smooth && ac.baseTime != null) {
         const dt = Math.min((now - ac.baseTime) / 1000, 90); // stop extrapolating stale data
-        const kts = ac.stationary ? 0 : ac.speedKts;
+        const kts = (ac.stationary || ac.fixed) ? 0 : ac.speedKts;
         const dKm = (kts * 1.852 / 3600) * dt;
         const rad = toRad(ac.track ?? ac.heading);
         const predLat = ac.baseLat + (dKm * Math.cos(rad)) / KM_PER_DEG_LAT;
@@ -1645,18 +2166,21 @@ class FlightradarRadarCard extends HTMLElement {
       const age = now - ac.lastSweep;
       const brightness = Math.max(0.35, 1 - age / sweepMs);
       const isSelected = ac.id === this._selectedId;
-      const fullBright = isSelected || ac.emergency;
+      // friendly blips answer like a transponder: always lit
+      const fullBright = isSelected || ac.emergency || ac.kind === 'friend';
       const lostDim = (ac.lostAt ? 0.45 : 1)
         * (ac.stationary && cfg.stationary_ships === 'dim' ? 0.5 : 1);
       const el = ac.marker.getElement();
       if (el) {
         const color = ac.emergency ? this._colors.emergency
           : isSelected ? this._colors.selected
+          : ac.kind === 'friend' ? this._colors.friend
           : this._colors.accent;
         el.style.setProperty('--blip-color', color);
         el.classList.toggle('selected', isSelected);
         // moored boats next to home would otherwise pulse forever
-        const inAlertRange = alertKm > 0 && !ac.stationary && Math.hypot(ac.x, ac.y) < alertKm;
+        const inAlertRange = alertKm > 0 && !ac.stationary && ac.kind !== 'friend'
+          && Math.hypot(ac.x, ac.y) < alertKm;
         el.classList.toggle('alert', !ac.lostAt && (ac.emergency || inAlertRange));
         if (inAlertRange && !ac.wasInAlert && !ac.lostAt && this._initialSyncDone) {
           this._playPing('proximity');
@@ -1704,7 +2228,7 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: 'flightradar-radar-card',
   name: 'Flightradar Radar Card',
-  description: 'Round radar scope showing live flights from the FlightRadar24 integration, and optionally ships from AIS.',
+  description: 'Round radar scope for live flights (FlightRadar24), and optionally ships (AIS), lightning, your own people and vehicles, wind, sun and moon.',
   preview: false,
 });
 

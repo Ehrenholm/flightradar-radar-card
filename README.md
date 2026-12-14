@@ -7,7 +7,8 @@
 A round, retro radar-scope Lovelace card for Home Assistant that displays live
 flights from the [AlexandrErohin/home-assistant-flightradar24](https://github.com/AlexandrErohin/home-assistant-flightradar24)
 integration — phosphor sweep, blip decay, dark map underlay, and an ATC-style
-contacts board.
+contacts board. Optionally it also shows ships (AIS), lightning strikes, your
+own people and vehicles, and wind, sun and moon on the bezel ring.
 
 ![Flightradar Radar Card](assets/screenshot.png)
 
@@ -18,6 +19,7 @@ contacts board.
 - [Installation](#installation)
 - [Add the card](#add-the-card)
 - [Ships (AIS, optional)](#ships-ais-optional)
+- [Lightning, friends, weather (optional)](#lightning-friends-weather-optional)
 - [Options](#options)
 - [Examples](#examples)
 - [FAQ](#faq)
@@ -39,6 +41,9 @@ contacts board.
 - Helicopters drawn as circle glyphs (detected from aircraft type)
 - Optional ships from AIS (e.g. Live Track Ships): hull glyphs turned to
   their heading, anchored/moored ships drawn as an anchor and dimmed or hidden
+- Optional lightning strikes (Blitzortung) that flash in and fade, your own
+  people and vehicles as always-lit "friendly" blips, and wind, sun and moon
+  (with its phase) on the bezel ring
 - Privacy-blocked aircraft identified by type (no "BLOCKED" labels) with
   stable anonymous tracks
 - Emergency squawks (7700/7600/7500) paint red, pulse, and sort first
@@ -150,11 +155,53 @@ time a ship moves (Live Track Ships measured ~27,000 rows in 30 hours for 43
 ships). The card only needs live state, so excluding them costs it nothing —
 see [the FAQ](#does-this-fill-my-home-assistant-database).
 
+## Lightning, friends, weather (optional)
+
+```yaml
+type: custom:flightradar-radar-card
+entity: sensor.flightradar24_current_in_area
+lightning_source: blitzortung
+friendly_entities:
+  - person.me
+  - device_tracker.car
+weather_entity: weather.home
+show_sun: true
+show_moon: true
+```
+
+- **Lightning** — install [Blitzortung](https://github.com/mrk-its/homeassistant-blitzortung)
+  from the Marketplace. Strikes inside the scope flash in when they land, then
+  fade over `lightning_max_age` minutes; the readout shows `⚡ count · nearest`.
+  With `sound_alerts` set to `proximity` or `all`, a strike closer than
+  `alert_distance_km` rumbles. Set Blitzortung up with **Coordinates** at
+  the same spot as the card's centre (your home by default), not a location
+  entity — the card's centre does not move. In its options, a radius near
+  the card's `radius_km` keeps its strike cap (100 by default) for strikes
+  the scope can actually show.
+- **Friendly blips** — `person.*` or `device_tracker.*` entities with GPS
+  (e.g. the Companion app, a car integration) are drawn as rings in their own
+  colour: always lit, never alarming, listed first, with home/away/zone, speed
+  and the person's picture when selected. Trackers without coordinates
+  (router-based) are skipped.
+- **Weather** — any `weather.*` entity (Met.no and SMHI are built in): wind
+  and temperature in the readout, and an arrow with the wind speed on the
+  bezel ring, where the wind comes from, pointing the way it blows.
+- **Sun** — `show_sun: true` puts a yellow sun on the bezel ring at the sun's
+  direction (from `sun.sun`), dimmed grey while it is below the horizon. The
+  bezel ring widens slightly when wind, sun or moon is shown; hover an icon
+  for details.
+- **Moon** — `show_moon: true` puts the moon on the bezel ring at its
+  direction, drawn in its current phase (crescent, half, gibbous, full), dimmed
+  while below the horizon. The card computes position and phase itself from
+  the date and the scope's centre — no integration needed.
+
+Any of these works without `entity`, for a scope without aircraft.
+
 ## Options
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `entity` | — (required unless `ais_source` is set) | FR24 "current in area" sensor |
+| `entity` | — (required unless `ais_source`, `lightning_source` or `friendly_entities` is set) | FR24 "current in area" sensor |
 | `radius_km` | `40` | Scope range; match your FR24 integration radius (not readable from the sensor) |
 | `latitude` / `longitude` | HA home | Scope center |
 | `site_label` | HA location name | Top-left readout text |
@@ -183,6 +230,12 @@ see [the FAQ](#does-this-fill-my-home-assistant-database).
 | `ais_source` | — | Show ships: the `source` of the AIS integration's `geo_location` entities, e.g. `live_track_ships`. See [Ships](#ships-ais-optional) |
 | `stationary_ships` | `dim` | `show` \| `dim` \| `hide` — anchored/moored ships |
 | `stationary_speed` | `0.5` | Knots below which a ship counts as stationary (GPS jitter keeps moored ships at a few tenths of a knot, so not 0) |
+| `lightning_source` | — | Show lightning: the `source` of the strikes' `geo_location` entities, e.g. `blitzortung` |
+| `lightning_max_age` | `30` | Minutes a strike stays on the scope, fading |
+| `friendly_entities` | — | List of `person.*` / `device_tracker.*` entities drawn as friendly blips |
+| `weather_entity` | — | `weather.*` entity for wind/temperature and the bezel wind arrow |
+| `show_sun` | `false` | Sun direction on the bezel ring |
+| `show_moon` | `false` | Moon direction and phase on the bezel ring (computed in the card) |
 | `debug` | `false` | On-screen viewport/size diagnostics |
 
 ## Examples
@@ -287,6 +340,7 @@ recorder:
   exclude:
     entity_globs:
       - geo_location.vessel_*   # ships from Live Track Ships
+      - geo_location.lightning_strike_*  # Blitzortung strikes
       - sensor.flightradar24_*  # FR24 sensors, incl. the flights list
     event_types:
       - live_track_ships_entry
@@ -306,6 +360,7 @@ action: recorder.purge_entities
 data:
   entity_globs:
     - geo_location.vessel_*
+    - geo_location.lightning_strike_*
     - sensor.flightradar24_*
   keep_days: 0
 ```
@@ -324,6 +379,13 @@ codes for the glyph detection, theme ideas, and FAQ additions.
 
 - [AlexandrErohin/home-assistant-flightradar24](https://github.com/AlexandrErohin/home-assistant-flightradar24)
   — the integration providing the flight data
+- [Live Track Ships](https://github.com/StrausbergAutomationWorks/LiveTrackShips)
+  — AIS ship data (optional)
+- [Blitzortung](https://github.com/mrk-its/homeassistant-blitzortung) and the
+  [Blitzortung.org](https://www.blitzortung.org/) network — lightning data
+  (optional)
+- [SunCalc](https://github.com/mourner/suncalc) by Vladimir Agafonkin (BSD-2)
+  — the moon position and phase formulas
 - [Leaflet](https://leafletjs.com/) — map rendering
 - [Esri](https://www.esri.com/) dark-gray canvas basemap tiles (default; no API
   key) · [OpenStreetMap](https://www.openstreetmap.org/) contributors — map data
