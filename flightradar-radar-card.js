@@ -1,9 +1,10 @@
 /**
- * flightradar-radar-card v1.4.3
+ * flightradar-radar-card v1.5.0
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map,
- * optionally with ships (AIS), lightning, friendly blips, wind, sun and moon.
+ * optionally with ships (AIS), public transport (Trafiklab), lightning, friendly
+ * blips, wind, sun and moon.
  *
  * Usage (after adding this file as a dashboard resource, type: module):
  *
@@ -54,6 +55,10 @@
  *                            # left out for a ships-only scope
  *   stationary_ships: dim    # optional: show | dim | hide — anchored/moored ships
  *   stationary_speed: 0.5    # optional, knots below which a ship counts as stationary
+ *   transit_entity: sensor.near_home_vehicles_in_area  # optional, public transport
+ *                            # from the Trafiklab Live Vehicles integration (its area
+ *                            # sensor). Given as `entity` instead, it makes a transit-only
+ *                            # scope centred on the area, with its radius, in km/h
  *   lightning_source: blitzortung  # optional, lightning strikes from the Blitzortung
  *                            # integration's geo_location entities
  *   lightning_max_age: 30    # optional, minutes a strike stays on the scope (fading)
@@ -87,7 +92,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.4.3';
+const CARD_VERSION = '1.5.0';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -227,6 +232,60 @@ function sameRefs(prev, list) {
   return !!prev && prev.length === list.length && list.every((s, i) => s === prev[i]);
 }
 
+// ---- Public transport (Trafiklab Live Vehicles) ----
+// One geo_location entity per vehicle, picked by source (+ the area sensor's
+// operator). The area sensor (sensor.<area>_vehicles_in_area) carries the
+// operator, the centre zone and the radius. Contract:
+// github.com/Ehrenholm/ha-trafiklab-vehicles/blob/main/docs/card-developers.md
+const TRANSIT_SOURCE = 'trafiklab_vehicles';
+const TRANSIT_AREA_RE = /^sensor\..+_vehicles_in_area$/;
+const TRANSIT_MODE_TEXT = {
+  bus: 'BUS', metro: 'METRO', train: 'TRAIN', tram: 'TRAM', ferry: 'FERRY', other: 'OTHER', unknown: '',
+};
+const OCCUPANCY_TEXT = {
+  empty: 'empty',
+  many_seats_available: 'many seats',
+  few_seats_available: 'few seats',
+  standing_room_only: 'standing room',
+  crushed_standing_room_only: 'crowded',
+  full: 'full',
+  not_accepting_passengers: 'not boarding',
+  not_boardable: 'not boardable',
+};
+
+// an area sensor of the integration, whatever its entity id was renamed to
+function isTransitAreaState(st) {
+  const a = (st && st.attributes) || {};
+  return a.operator != null && a.radius_km != null && !Array.isArray(a.flights);
+}
+
+function parseVehicle(stateObj) {
+  const a = stateObj.attributes || {};
+  const lat = num(a.latitude);
+  const lon = num(a.longitude);
+  if (lat == null || lon == null) return null;
+  const vid = field(a.vehicle_id) || stateObj.entity_id.replace(/^geo_location\.trafiklab_vehicles_/, '');
+  const op = field(a.operator);
+  const kmh = num(a.speed_kmh);
+  const bearing = num(a.bearing);
+  const mode = Object.prototype.hasOwnProperty.call(TRANSIT_MODE_TEXT, a.mode) ? a.mode : 'unknown';
+  return {
+    id: `tl-${op}-${vid}`,
+    lat,
+    lon,
+    // the card works in knots internally; null = not reported
+    kts: kmh == null ? null : kmh / 1.852,
+    bearing: bearing == null ? null : ((bearing % 360) + 360) % 360,
+    mode,
+    // line is null until the integration's static data has loaded
+    line: field(a.line) || (vid.length > 6 ? `#${vid.slice(-4)}` : vid),
+    dest: field(a.destination),
+    trainNo: field(a.train_number),
+    occupancy: OCCUPANCY_TEXT[a.occupancy] || '',
+    reportedAt: Date.parse(a.timestamp || '') || null,
+  };
+}
+
 const COMPASS_16 = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
 
 // weather entities give wind_bearing in degrees, or (some providers) as a
@@ -346,6 +405,16 @@ const SHIP_SVG = '<svg viewBox="0 0 14 14">'
   + '<g class="anchor"><circle cx="7" cy="2.6" r="1.6"/>'
   + '<path d="M7 4.2 V12.8 M4.5 6.5 H9.5 M2.2 9.5 Q7 15.5 11.8 9.5"/></g></svg>';
 
+// public-transport glyphs, nose up (north) before rotation by bearing
+const TRANSIT_SVG = {
+  bus: '<path d="M7 .8 L10.6 3.6 V13.2 H3.4 V3.6 Z"/>',
+  tram: '<path d="M7 .5 L9.3 2.8 V11.2 L7 13.5 L4.7 11.2 V2.8 Z"/>',
+  train: '<path d="M7 .2 C9 .2 9.6 2 9.6 3.4 V13.8 H4.4 V3.4 C4.4 2 5 .2 7 .2 Z"/>',
+  metro: '<circle cx="7" cy="8" r="4.6"/><path d="M7 .4 L9.2 3.4 H4.8 Z"/>',
+  ferry: '<path d="M7 .5 L10.5 4.5 L10.5 13.5 L3.5 13.5 L3.5 4.5 Z"/>',
+  other: '<path d="M7 1 L12 7 L7 13 L2 7 Z"/>',
+};
+
 // Leaflet is loaded as a private ES module and kept in LEAF, never in window.L.
 // Home Assistant's own map cards use the global L (with the markercluster plugin
 // attached), so sharing it breaks whichever map loads second: HA's map throws
@@ -417,13 +486,13 @@ const CARD_CSS = `
     color:var(--soft); text-transform:uppercase;
   }
   .readout span b{ color: var(--green); font-weight:600; }
-  .readout #dataAge.stale{
+  .readout #dataAge.stale, .readout #transitReadout.stale{
     color: var(--emergency);
     animation: staleBlink 1.2s steps(2) infinite;
   }
   @keyframes staleBlink{ 50%{ opacity:.35; } }
   @media (prefers-reduced-motion: reduce){
-    .readout #dataAge.stale{ animation: none; }
+    .readout #dataAge.stale, .readout #transitReadout.stale{ animation: none; }
   }
 
   .radar-wrap{
@@ -545,6 +614,11 @@ const CARD_CSS = `
   }
   .blip-shape.ship.moored .hull{ display:none; }
   .blip-shape.ship.moored .anchor{ display:inline; }
+  .blip-shape.transit{
+    width:14px; height:14px; border:0;
+    transform-origin:50% 50%;
+  }
+  .blip-shape.transit svg{ display:block; width:14px; height:14px; overflow:visible; fill:var(--blip-color, var(--green)); }
   .blip-shape.friend{
     width:12px; height:12px; border:2px solid var(--blip-color, var(--green));
     border-radius:50%;
@@ -679,6 +753,7 @@ function toRad(d) { return d * Math.PI / 180; }
 
 const EDITOR_SCHEMA = [
   { name: 'entity', selector: { entity: { domain: 'sensor' } } },
+  { name: 'transit_entity', selector: { entity: { domain: 'sensor' } } },
   { name: 'radius_km', selector: { number: { min: 1, max: 500, step: 1, mode: 'box' } } },
   { name: 'contacts_position', selector: { select: { mode: 'dropdown', options: CONTACTS_POSITIONS.map((v) => ({ value: v, label: v })) } } },
   { name: 'theme', selector: { select: { mode: 'dropdown', options: Object.keys(THEMES).map((v) => ({ value: v, label: v })) } } },
@@ -717,8 +792,9 @@ const EDITOR_SCHEMA = [
 ];
 
 const EDITOR_LABELS = {
-  entity: 'Entity (FR24 current-in-area sensor)',
-  radius_km: 'Radius (km) — set to match your FR24 integration',
+  entity: 'Entity (FR24 current-in-area sensor, or a Trafiklab vehicles-in-area sensor)',
+  transit_entity: 'Public transport: Trafiklab vehicles-in-area sensor (next to FR24)',
+  radius_km: 'Radius (km): match your FR24 integration (a Trafiklab-only card reads it from the sensor)',
   contacts_position: 'Contacts panel position',
   theme: 'Color theme',
   show_details: 'Show aircraft details in contacts (model, route…)',
@@ -785,6 +861,15 @@ const EDITOR_DEFAULTS = {
   show_version: true,
 };
 
+// a card whose only area source is a Trafiklab area sensor: it takes centre,
+// radius and km/h from that sensor unless the config sets them
+function transitOnlyConfig(config, hass) {
+  const c = config || {};
+  const isArea = (id) => !!id && (TRANSIT_AREA_RE.test(id) || isTransitAreaState(hass && hass.states[id]));
+  if (c.entity && !isArea(c.entity)) return false;
+  return !!(c.transit_entity || c.entity) && !c.ais_source;
+}
+
 class FlightradarRadarCardEditor extends HTMLElement {
   setConfig(config) {
     this._config = { ...config };
@@ -816,7 +901,12 @@ class FlightradarRadarCardEditor extends HTMLElement {
     }
     this._form.hass = this._hass;
     this._form.schema = EDITOR_SCHEMA;
-    this._form.data = { ...EDITOR_DEFAULTS, ...this._config };
+    const defaults = { ...EDITOR_DEFAULTS };
+    if (transitOnlyConfig(this._config, this._hass)) {
+      delete defaults.radius_km;
+      delete defaults.speed_unit;
+    }
+    this._form.data = { ...defaults, ...this._config };
   }
 }
 
@@ -870,9 +960,16 @@ class FlightradarRadarCard extends HTMLElement {
   }
 
   static getStubConfig(hass) {
-    const entity = Object.keys(hass?.states || {}).find(
-      (id) => id.startsWith('sensor.flightradar24')
-    );
+    const states = hass?.states || {};
+    const entity = Object.keys(states).find((id) => id.startsWith('sensor.flightradar24'));
+    if (!entity) {
+      // no FR24: a Trafiklab area sensor makes a public-transport scope
+      const area = Object.keys(states).find((id) => id.startsWith('sensor.') && isTransitAreaState(states[id]));
+      if (area) {
+        const { radius_km, speed_unit, ...rest } = EDITOR_DEFAULTS;
+        return { entity: area, ...rest };
+      }
+    }
     return {
       entity: entity || 'sensor.flightradar24_current_in_area',
       ...EDITOR_DEFAULTS,
@@ -881,10 +978,21 @@ class FlightradarRadarCard extends HTMLElement {
 
   setConfig(config) {
     const friends = config && config.friendly_entities;
-    if (!config || (!config.entity && !config.ais_source && !config.lightning_source
+    if (!config || (!config.entity && !config.transit_entity && !config.ais_source && !config.lightning_source
       && !(Array.isArray(friends) ? friends.length : friends))) {
-      throw new Error('flightradar-radar-card: "entity" is required (e.g. sensor.flightradar24_current_in_area), or at least one of "ais_source", "lightning_source", "friendly_entities"');
+      throw new Error('flightradar-radar-card: "entity" is required (e.g. sensor.flightradar24_current_in_area), or at least one of "transit_entity", "ais_source", "lightning_source", "friendly_entities"');
     }
+    this._rawConfig = config;
+    // entity may name a Trafiklab area sensor instead of FR24: then it is the
+    // transit source (by its usual id here, by its attributes once hass is in)
+    let entity = config.entity ? String(config.entity) : '';
+    let transitEntity = config.transit_entity ? String(config.transit_entity) : '';
+    if (entity && !transitEntity && (TRANSIT_AREA_RE.test(entity)
+      || (this._transitAreaIds && this._transitAreaIds.has(entity)))) {
+      transitEntity = entity;
+      entity = '';
+    }
+    const transitOnly = !!transitEntity && !entity && !config.ais_source;
     if (config.radius_km != null && !(Number(config.radius_km) > 0)) {
       throw new Error('flightradar-radar-card: "radius_km" must be a positive number');
     }
@@ -909,9 +1017,13 @@ class FlightradarRadarCard extends HTMLElement {
     if (config.stationary_ships != null && !STATIONARY_MODES.includes(config.stationary_ships)) {
       throw new Error(`flightradar-radar-card: "stationary_ships" must be one of ${STATIONARY_MODES.join(', ')}`);
     }
+    this._radiusExplicit = config.radius_km != null;
     this._config = {
       ...config,
-      radius_km: config.radius_km != null ? Number(config.radius_km) : DEFAULT_RADIUS_KM,
+      entity,
+      transit_entity: transitEntity,
+      radius_km: config.radius_km != null ? Number(config.radius_km)
+        : (transitOnly && this._transitArea && this._transitArea.radius) || DEFAULT_RADIUS_KM,
       contacts_position: config.contacts_position || 'right',
       map_brightness: config.map_brightness != null ? Number(config.map_brightness) : DEFAULT_MAP_BRIGHTNESS,
       sweep_period: Number(config.sweep_period) > 0 ? Number(config.sweep_period) : DEFAULT_SWEEP_PERIOD_S,
@@ -930,7 +1042,7 @@ class FlightradarRadarCard extends HTMLElement {
       linger_time: Number(config.linger_time) >= 0 ? Number(config.linger_time) : 45,
       sound_alerts: config.sound_alerts || 'none',
       stale_after: Number(config.stale_after) >= 0 ? Number(config.stale_after) : 120,
-      speed_unit: config.speed_unit || 'kts',
+      speed_unit: config.speed_unit || (transitOnly ? 'kmh' : 'kts'),
       altitude_unit: config.altitude_unit || 'ft',
       tile_url: config.tile_url || DEFAULT_TILE_URL,
       tile_attribution: config.tile_attribution != null ? config.tile_attribution
@@ -1014,19 +1126,22 @@ class FlightradarRadarCard extends HTMLElement {
     if (headId && headAlt) {
       // ships have no altitude: that column shows their course instead, and
       // friendly blips show where they are (home / away / zone)
-      const air = !!cfg.entity;
-      const sea = !!cfg.ais_source;
-      const own = cfg.friendly_entities.length > 0;
-      const mixed = (air ? 1 : 0) + (sea ? 1 : 0) + (own ? 1 : 0) > 1;
-      headId.textContent = mixed ? 'Contact' : (sea ? 'Vessel' : (own ? 'Name' : 'Flight'));
-      headAlt.textContent = air && sea ? 'Alt/Crs'
-        : air ? 'Alt' : sea ? 'Crs' : own ? 'Where' : 'Alt';
+      // (public transport shows its mode there)
+      const active = [
+        [!!cfg.entity, 'Flight', 'Alt'],
+        [!!cfg.ais_source, 'Vessel', 'Crs'],
+        [!!cfg.transit_entity, 'Line', 'Type'],
+        [cfg.friendly_entities.length > 0, 'Name', 'Where'],
+      ].filter(([on]) => on);
+      headId.textContent = active.length > 1 ? 'Contact' : (active[0] ? active[0][1] : 'Flight');
+      headAlt.textContent = active.length ? active.slice(0, 2).map((k) => k[2]).join('/') : 'Alt';
     }
     // bezel content depends on radius (ring labels) — rebuild it when config changes
     if (this.shadowRoot && this.shadowRoot.getElementById('bezel')) {
       this._buildBezel();
     }
     this._updateSoundToggle();
+    this._updateTransitReadout();
   }
 
   // ---- Sound alerts (Web Audio synthesized pings, no audio files) ----
@@ -1126,15 +1241,86 @@ class FlightradarRadarCard extends HTMLElement {
     this._hass = hass;
     if (!this._config) return;
 
+    const cfg = this._config;
+    // entity renamed away from *_vehicles_in_area: recognise the area sensor
+    // by its attributes and treat it as the transit source
+    if (cfg.entity && !cfg.transit_entity && isTransitAreaState(hass.states[cfg.entity])) {
+      (this._transitAreaIds || (this._transitAreaIds = new Set())).add(cfg.entity);
+      this.setConfig(this._rawConfig);
+      this.hass = hass; // once more, now as the transit source
+      return;
+    }
+    if (cfg.transit_entity) this._syncTransitArea(hass);
     this._tryInitMap();
     if (this._config.entity) this._ingestFlights(hass);
     this._ingestOverlays(hass);
   }
 
-  // everything besides FR24: ships, lightning, friendly blips, weather/sun
+  // Trafiklab area sensor: operator, centre zone and radius. A transit-only
+  // card follows the sensor's centre and radius unless its config sets them.
+  // The sensor loses its attributes while unavailable: the last ones stay.
+  _syncTransitArea(hass) {
+    const cfg = this._config;
+    const st = hass.states[cfg.transit_entity];
+    const a = (st && st.attributes) || {};
+    const area = this._transitArea || (this._transitArea = {});
+    if (field(a.operator)) area.operator = String(a.operator);
+    const r = num(a.radius_km);
+    if (r > 0) area.radius = r;
+    const zone = a.center ? hass.states[a.center] : null;
+    const zl = zone && zone.attributes ? num(zone.attributes.latitude) : null;
+    const zo = zone && zone.attributes ? num(zone.attributes.longitude) : null;
+    if (zl != null && zo != null) area.center = { lat: zl, lon: zo, zone: a.center };
+    if (st !== this._lastTransitArea) {
+      this._lastTransitArea = st;
+      this._updateTransitReadout();
+    }
+    if (cfg.entity) return; // FR24 sets the scope's area
+    let changed = false;
+    if (!this._radiusExplicit && area.radius && cfg.radius_km !== area.radius) {
+      cfg.radius_km = area.radius;
+      changed = true;
+    }
+    const c = this._resolveCenter();
+    if (this._map && c && this._center && (c.lat !== this._center.lat || c.lon !== this._center.lon)) {
+      changed = true;
+    }
+    if (changed) {
+      if (this._map) this._destroyMap();
+      this._applyConfigStyles(); // ring labels follow the radius
+    }
+  }
+
+  // readout: vehicles on the scope, or OFFLINE / ERROR from the area sensor
+  _updateTransitReadout() {
+    const root = this.shadowRoot;
+    const wrap = root && root.getElementById('transitWrap');
+    const out = root && root.getElementById('transitReadout');
+    if (!wrap || !out) return;
+    const cfg = this._config;
+    wrap.hidden = !(cfg && cfg.transit_entity);
+    if (wrap.hidden) return;
+    const st = this._lastTransitArea;
+    let n = 0;
+    for (const ac of this._aircraft.values()) if (ac.kind === 'transit' && !ac.lostAt) n++;
+    let text = String(n);
+    let bad = false;
+    if (!st) {
+      text = 'NO SENSOR'; bad = true;
+    } else if (st.state === 'unavailable' || st.state === 'unknown') {
+      text = 'OFFLINE'; bad = true;
+    } else if (st.attributes && st.attributes.last_error) {
+      text = `${n} · ERROR`; bad = true;
+    }
+    out.textContent = text;
+    out.classList.toggle('stale', bad);
+    wrap.title = bad && st && st.attributes && st.attributes.last_error ? String(st.attributes.last_error) : '';
+  }
+
+  // everything besides FR24: ships, lightning, transit, friendly blips, weather/sun
   _ingestOverlays(hass) {
     const cfg = this._config;
-    if (cfg.ais_source || cfg.lightning_source) this._ingestGeo(hass);
+    if (cfg.ais_source || cfg.lightning_source || cfg.transit_entity) this._ingestGeo(hass);
     if (cfg.friendly_entities.length) this._ingestFriends(hass);
     if (cfg.weather_entity || cfg.show_sun) this._updateEnv(hass);
   }
@@ -1173,9 +1359,13 @@ class FlightradarRadarCard extends HTMLElement {
     if (!this._map) return; // _tryInitMap calls back here once the map exists
     const shipSrc = this._config.ais_source;
     const strikeSrc = this._config.lightning_source;
+    const transitOn = !!this._config.transit_entity;
+    // one vehicle entity can serve several areas: keep this sensor's operator
+    const operator = transitOn && this._transitArea ? this._transitArea.operator : null;
     const states = hass.states;
     const ships = [];
     const strikes = [];
+    const vehicles = [];
     for (const id in states) {
       if (!id.startsWith('geo_location.')) continue;
       const s = states[id];
@@ -1183,6 +1373,11 @@ class FlightradarRadarCard extends HTMLElement {
       if (!src) continue;
       if (src === shipSrc) ships.push(s);
       else if (src === strikeSrc) strikes.push(s);
+      else if (transitOn && src === TRANSIT_SOURCE && (!operator || s.attributes.operator === operator)) vehicles.push(s);
+    }
+    if (transitOn && !sameRefs(this._lastVehicleStates, vehicles)) {
+      this._lastVehicleStates = vehicles;
+      this._reconcileTransit(vehicles.map(parseVehicle).filter(Boolean));
     }
     if (shipSrc && !sameRefs(this._lastShipStates, ships)) {
       this._lastShipStates = ships;
@@ -1429,6 +1624,7 @@ class FlightradarRadarCard extends HTMLElement {
             <span id="dataAgeWrap" hidden>DATA <b id="dataAge">—</b></span>
             <span id="strikeWrap" hidden>⚡ <b id="strikeReadout">—</b></span>
             <span id="wxWrap" hidden>WX <b id="wxReadout">—</b></span>
+            <span id="transitWrap" hidden>TRANSIT <b id="transitReadout">—</b></span>
             <span id="clock">--:--:--</span>
             <button class="sound-toggle" id="soundToggle" hidden></button>
           </div>
@@ -1554,11 +1750,14 @@ class FlightradarRadarCard extends HTMLElement {
   _resolveCenter() {
     const cfg = this._config || {};
     if (cfg.latitude != null && cfg.longitude != null) {
-      return { lat: Number(cfg.latitude), lon: Number(cfg.longitude) };
+      return { lat: Number(cfg.latitude), lon: Number(cfg.longitude), src: 'card config' };
     }
+    // a transit-only card is centred on its area's zone
+    const tc = cfg.transit_entity && !cfg.entity && this._transitArea && this._transitArea.center;
+    if (tc) return { lat: tc.lat, lon: tc.lon, src: `Trafiklab area (${tc.zone})` };
     const haCfg = this._hass?.config;
     if (haCfg && haCfg.latitude != null && haCfg.longitude != null) {
-      return { lat: haCfg.latitude, lon: haCfg.longitude };
+      return { lat: haCfg.latitude, lon: haCfg.longitude, src: 'HA home location' };
     }
     return null;
   }
@@ -1652,6 +1851,7 @@ class FlightradarRadarCard extends HTMLElement {
     this._lastStrikeStates = null;
     this._initialStrikeSyncDone = false;
     this._lastFriendStates = null;
+    this._lastVehicleStates = null;
     // with only lightning configured nothing else redraws the (now empty) board
     if (this._config) this._renderContacts();
     if (this._resizeObserver) { this._resizeObserver.disconnect(); this._resizeObserver = null; }
@@ -1665,8 +1865,9 @@ class FlightradarRadarCard extends HTMLElement {
     return { x, y };
   }
 
-  _makeIcon(kind) {
+  _makeIcon(kind, mode) {
     const shape = kind === 'sea' ? `<div class="blip-shape ship">${SHIP_SVG}</div>`
+      : kind === 'transit' ? `<div class="blip-shape transit"><svg viewBox="0 0 14 14">${TRANSIT_SVG[mode] || TRANSIT_SVG.other}</svg></div>`
       : kind === 'friend' ? '<div class="blip-shape friend"></div>'
       : '<div class="blip-shape"></div>';
     return LEAF.divIcon({
@@ -1837,6 +2038,55 @@ class FlightradarRadarCard extends HTMLElement {
     this._initialShipSyncDone = true;
   }
 
+  // Public transport. All vehicles of an area update together once per scan
+  // interval (90 s by default); between updates a vehicle is dead-reckoned
+  // for at most about one interval, since buses stop at every stop.
+  _reconcileTransit(vehicles) {
+    const cfg = this._config;
+    const nowT = performance.now();
+    // HA can deliver one batch in a few state updates: only gaps of several
+    // seconds count as the scan interval
+    if (this._transitBatchAt != null && nowT - this._transitBatchAt > 4000) {
+      const gap = (nowT - this._transitBatchAt) / 1000;
+      this._transitIntervalS = this._transitIntervalS ? this._transitIntervalS * 0.6 + gap * 0.4 : gap;
+    }
+    if (this._transitBatchAt == null || nowT - this._transitBatchAt > 4000) this._transitBatchAt = nowT;
+    const cap = Math.min(90, Math.max(10, this._transitIntervalS || 60));
+    const seen = new Set();
+    for (const v of vehicles) {
+      // vehicles are not tied to an area: keep to what is on the scope
+      const { x, y } = this._kmOffsets(v.lat, v.lon);
+      if (Math.hypot(x, y) > cfg.radius_km * 1.05) continue;
+      seen.add(v.id);
+      let ac = this._aircraft.get(v.id);
+      if (ac && ac.mode !== v.mode) {
+        ac.mode = v.mode;
+        ac.marker.setIcon(this._makeIcon('transit', v.mode));
+      }
+      // no new-contact ping: buses come and go all day
+      if (!ac) {
+        ac = this._createContact(v.id, 'transit', v.lat, v.lon, v.mode);
+        ac.mode = v.mode;
+      }
+      ac.callsign = v.line;
+      ac.dest = v.dest;
+      ac.trainNo = v.trainNo;
+      ac.occupancy = v.occupancy;
+      ac.reportedAt = v.reportedAt;
+      ac.speedKnown = v.kts != null;
+      ac.speedKts = v.kts || 0;
+      ac.heading = v.bearing ?? 0;
+      ac.track = v.bearing ?? 0;
+      // unknown bearing: no direction, no drift
+      ac.fixed = v.bearing == null;
+      ac.drCapS = cap;
+      this._placeContact(ac, v.lat, v.lon, true);
+    }
+    this._expireMissing('transit', seen);
+    this._renderContacts();
+    this._updateTransitReadout();
+  }
+
   // Lightning strikes are not contacts: no list rows, no selection. They flash
   // in, then fade over lightning_max_age (see _updateStrikes on the clock tick).
   _reconcileStrikes(states) {
@@ -1947,7 +2197,7 @@ class FlightradarRadarCard extends HTMLElement {
     this._renderContacts();
   }
 
-  _createContact(id, kind, lat, lon) {
+  _createContact(id, kind, lat, lon, mode) {
     const L = LEAF;
     const ac = {
       id,
@@ -1958,7 +2208,7 @@ class FlightradarRadarCard extends HTMLElement {
       trend: '',
       dispLat: lat,
       dispLon: lon,
-      marker: L.marker([lat, lon], { icon: this._makeIcon(kind), interactive: true }).addTo(this._map),
+      marker: L.marker([lat, lon], { icon: this._makeIcon(kind, mode), interactive: true }).addTo(this._map),
     };
     if (this._config.trail_style === 'dots') {
       ac.dots = [];
@@ -1991,7 +2241,7 @@ class FlightradarRadarCard extends HTMLElement {
     // a jump the reported speed cannot explain (a position glitch, or a track
     // picked up again after a long gap) starts a fresh trail instead of
     // drawing a long straight line across the scope
-    if (last && ac.lastFixAt != null && (ac.kind === 'air' || ac.kind === 'sea')) {
+    if (last && ac.lastFixAt != null && ac.kind !== 'friend') {
       const dKm = Math.hypot(
         (lon - last[1]) * KM_PER_DEG_LAT * Math.cos(toRad(lat)),
         (lat - last[0]) * KM_PER_DEG_LAT,
@@ -2063,7 +2313,7 @@ class FlightradarRadarCard extends HTMLElement {
     const hass = this._hass;
     const states = (hass && hass.states) || {};
     const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-    const kinds = { air: 0, sea: 0, friend: 0 };
+    const kinds = { air: 0, sea: 0, friend: 0, transit: 0 };
     let lost = 0;
     let stationary = 0;
     for (const ac of this._aircraft.values()) {
@@ -2076,7 +2326,7 @@ class FlightradarRadarCard extends HTMLElement {
     const lines = [];
     const line = (label, text) => lines.push(`<b>${label}</b> ${text}`);
     const center = this._center || this._resolveCenter();
-    const centerSrc = cfg.latitude != null && cfg.longitude != null ? 'card config' : 'HA home location';
+    const centerSrc = center && center.src ? center.src : 'HA home location';
     line('CARD', `v${CARD_VERSION} · Leaflet ${LEAFLET_VERSION} · theme ${esc(cfg.theme)} · sweep ${cfg.sweep_period}s`
       + ` · trail ${esc(cfg.trail_style)} ${cfg.trail_length} · smooth ${cfg.smooth_motion ? 'on' : 'off'}`
       + ` · sound ${esc(cfg.sound_alerts)}${cfg.alert_distance_km ? ` · alert ${cfg.alert_distance_km} km` : ''}`);
@@ -2117,6 +2367,24 @@ class FlightradarRadarCard extends HTMLElement {
         + ` (last ${cfg.lightning_max_age} min)` + (n ? '' : ' — no geo_location with this source'));
     } else {
       line('LIGHTNING', 'off (no lightning_source)');
+    }
+    if (cfg.transit_entity) {
+      const st = states[cfg.transit_entity];
+      const area = this._transitArea || {};
+      let n = 0;
+      for (const id in states) {
+        const a = id.startsWith('geo_location.') && states[id].attributes;
+        if (a && a.source === TRANSIT_SOURCE && (!area.operator || a.operator === area.operator)) n++;
+      }
+      const sensorText = !st ? 'not found'
+        : st.state === 'unavailable' ? 'unavailable (feed not readable)'
+        : `${esc(st.state)} in area${st.attributes.last_error ? ` · error: ${esc(st.attributes.last_error)}` : ''}`;
+      line('TRANSIT', `${esc(cfg.transit_entity)} → ${sensorText} · operator ${esc(area.operator || '?')}`
+        + ` · area ${area.radius ? `${area.radius} km` : '?'} around ${esc(area.center ? area.center.zone : '?')}`
+        + ` · ${n} vehicles (${TRANSIT_SOURCE}) · ${kinds.transit} on scope`
+        + (this._transitIntervalS ? ` · updates every ~${Math.round(this._transitIntervalS)}s` : ''));
+    } else {
+      line('TRANSIT', 'off (no transit_entity)');
     }
     line('GEO SOURCES', srcText);
     if (cfg.friendly_entities.length) {
@@ -2179,6 +2447,11 @@ class FlightradarRadarCard extends HTMLElement {
   }
 
   _tagText(ac) {
+    if (ac.kind === 'transit') {
+      const dest = ac.dest ? `→ ${ac.dest.length > 16 ? `${ac.dest.slice(0, 15)}…` : ac.dest} ` : '';
+      return `${dest}${ac.speedKnown ? `${this._fmtSpd(ac.speedKts)}${this._spdUnitLabel()}` : ''}`.trim()
+        || TRANSIT_MODE_TEXT[ac.mode] || '—';
+    }
     if (ac.kind === 'friend') {
       return ac.speedKts ? `${ac.where} ${this._fmtSpd(ac.speedKts)}${this._spdUnitLabel()}` : ac.where;
     }
@@ -2219,8 +2492,10 @@ class FlightradarRadarCard extends HTMLElement {
         ['cs', ac.callsign],
         ['', ac.kind === 'sea' ? this._fmtCourse(ac)
           : ac.kind === 'friend' ? ac.where.slice(0, 7)
+          : ac.kind === 'transit' ? (TRANSIT_MODE_TEXT[ac.mode] || '—')
           : `${this._fmtAlt(ac.alt)}${ac.trend || ''}`],
-        ['', ac.kind === 'friend' && !ac.speedKts ? '—' : this._fmtSpd(ac.speedKts)],
+        ['', (ac.kind === 'friend' && !ac.speedKts) || (ac.kind === 'transit' && !ac.speedKnown)
+          ? '—' : this._fmtSpd(ac.speedKts)],
         ['', `${dist.toFixed(0)}km`],
       ];
       for (const [cls, text] of cells) {
@@ -2237,6 +2512,13 @@ class FlightradarRadarCard extends HTMLElement {
           subLines = [
             [ac.where.length > 7 ? ac.where : '', seen ? `seen ${seen}` : '',
               ac.accuracy != null ? `±${Math.round(ac.accuracy)} m` : ''].filter(Boolean).join(' · '),
+          ].filter(Boolean);
+        } else if (ac.kind === 'transit') {
+          const age = ac.reportedAt ? Math.max(0, Math.round((Date.now() - ac.reportedAt) / 1000)) : null;
+          subLines = [
+            [ac.dest ? `→ ${ac.dest}` : '', ac.occupancy].filter(Boolean).join(' · '),
+            [ac.trainNo ? `train ${ac.trainNo}` : '', age != null ? `seen ${this._fmtAge(age).toLowerCase()} ago` : '']
+              .filter(Boolean).join(' · '),
           ].filter(Boolean);
         } else if (ac.kind === 'sea') {
           subLines = [
@@ -2265,10 +2547,11 @@ class FlightradarRadarCard extends HTMLElement {
       listEl.appendChild(li);
     }
     const cfg = this._config;
-    const kinds = [['air', !!cfg.entity], ['sea', !!cfg.ais_source], ['own', cfg.friendly_entities.length > 0]]
+    const kinds = [['air', !!cfg.entity], ['sea', !!cfg.ais_source], ['transit', !!cfg.transit_entity],
+      ['own', cfg.friendly_entities.length > 0]]
       .filter(([, on]) => on).map(([k]) => k);
     if (kinds.length > 1) {
-      const n = { air: 0, sea: 0, own: 0 };
+      const n = { air: 0, sea: 0, transit: 0, own: 0 };
       for (const ac of this._aircraft.values()) n[ac.kind === 'friend' ? 'own' : ac.kind]++;
       countEl.textContent = kinds.map((k) => `${n[k]} ${k}`).join(' · ');
     } else {
@@ -2323,7 +2606,9 @@ class FlightradarRadarCard extends HTMLElement {
       }
       // dead reckoning: glide the blip along its track between integration updates
       if (smooth && ac.baseTime != null) {
-        const dt = Math.min((now - ac.baseTime) / 1000, 90); // stop extrapolating stale data
+        // stop extrapolating stale data (public transport: after about one
+        // scan interval, as vehicles stop often)
+        const dt = Math.min((now - ac.baseTime) / 1000, ac.drCapS || 90);
         const kts = (ac.stationary || ac.fixed) ? 0 : ac.speedKts;
         const dKm = (kts * 1.852 / 3600) * dt;
         const rad = toRad(ac.track ?? ac.heading);
@@ -2360,7 +2645,8 @@ class FlightradarRadarCard extends HTMLElement {
         el.style.setProperty('--blip-color', color);
         el.classList.toggle('selected', isSelected);
         // moored boats next to home would otherwise pulse forever
-        const inAlertRange = alertKm > 0 && !ac.stationary && ac.kind !== 'friend'
+        // nor buses that pass every few minutes
+        const inAlertRange = alertKm > 0 && !ac.stationary && ac.kind !== 'friend' && ac.kind !== 'transit'
           && Math.hypot(ac.x, ac.y) < alertKm;
         el.classList.toggle('alert', !ac.lostAt && (ac.emergency || inAlertRange));
         if (inAlertRange && !ac.wasInAlert && !ac.lostAt && this._initialSyncDone) {
@@ -2417,7 +2703,7 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: 'flightradar-radar-card',
   name: 'Flightradar Radar Card',
-  description: 'Round radar scope for live flights (FlightRadar24), and optionally ships (AIS), lightning, your own people and vehicles, wind, sun and moon.',
+  description: 'Round radar scope for live flights (FlightRadar24), and optionally ships (AIS), public transport (Trafiklab), lightning, your own people and vehicles, wind, sun and moon.',
   preview: false,
 });
 
