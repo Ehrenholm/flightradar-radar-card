@@ -33,11 +33,12 @@ own people and vehicles, and wind, sun and moon on the bezel ring.
   exactly when the beam passes), scanlines, vignette, bezel with compass and
   labelled range rings
 - Dark Leaflet basemap (Esri dark-gray tiles, no API key), tinted to match the theme
-- Live aircraft blips with heading, callsign, and trails (line or
+- Live aircraft blips with heading, callsign, and fading trails (line or
   phosphor-dot style); smooth dead-reckoned motion between sensor updates
 - Contacts board: altitude/speed/range plus airline, model, registration and
-  route; click a row or a blip to select — shows an ATC data tag on the scope
-  and the aircraft photo in the panel
+  route (ships: type, length, destination; friends: home/away and last seen);
+  click a row or a blip to select — shows an ATC data tag on the scope and the
+  photo in the panel
 - Helicopters drawn as circle glyphs (detected from aircraft type)
 - Optional ships from AIS (e.g. Live Track Ships): hull glyphs turned to
   their heading, anchored/moored ships drawn as an anchor and dimmed or hidden
@@ -56,12 +57,13 @@ own people and vehicles, and wind, sun and moon on the bezel ring.
 - Sizes itself to the dashboard column **and** the screen height (wall-tablet
   friendly, works in old Android WebViews); proximity alert, startup
   animation, and more — all configurable
-- Visual config editor with every option; running version shown in the map
-  attribution corner
+- Visual config editor for every option except the tile settings (YAML only);
+  the running version is shown small below the scope, and `debug: true` opens
+  a diagnostics panel
 
 ## Preparation
 
-The card reads the `flights` attribute of a sensor created by the
+For aircraft, the card reads the `flights` attribute of a sensor created by the
 [FlightRadar24 integration](https://github.com/AlexandrErohin/home-assistant-flightradar24)
 (install it from the Marketplace first). Note down two things from that integration's
 configuration:
@@ -70,6 +72,9 @@ configuration:
   exposed on the sensor, so the card can't read it automatically)
 - the **min/max altitude** filters — these decide which aircraft ever reach
   the card (helicopters fly low: keep min altitude at 0 to see them)
+
+Ships, lightning, friendly blips and the bezel's wind, sun and moon are
+optional extras on top (each set up below), and also work without aircraft.
 
 ## Installation
 
@@ -102,12 +107,12 @@ correct cache-busting (no manual version juggling).
    and copy it to your Home Assistant `config/www/` folder.
 2. Settings → Dashboards → ⋮ → Resources → Add resource:
    - URL: `/local/flightradar-radar-card.js?v=1` — bump the `?v=` number on
-     every update to defeat caches (the running version is shown in the
-     map's bottom-right corner)
+     every update to defeat caches (the running version is shown small below
+     the scope, bottom right)
    - Type: **JavaScript module**
 3. On tablets running the companion app, use Settings → Companion app →
    Troubleshooting → *Reset frontend cache* after updating if the version
-   in the corner looks stale.
+   below the scope looks stale.
 
 ## Add the card
 
@@ -226,7 +231,8 @@ Any of these works without `entity`, for a scope without aircraft.
 | `speed_unit` | `kts` | `kts` \| `kmh` |
 | `altitude_unit` | `ft` | `ft` \| `m` |
 | `tile_url` | Esri dark-gray | Basemap tile template. Defaults to Esri's dark-gray canvas (no API key). Override to use another provider — e.g. a CARTO template carrying your own `?api_key=…` |
-| `tile_attribution` | `Tiles © Esri` | Attribution text shown on the map for a custom `tile_url` |
+| `tile_attribution` | `Tiles © Esri` | Credit for a custom `tile_url`, shown small below the scope (bottom left) |
+| `tile_subdomains` | `abc` | Subdomains for a `tile_url` containing `{s}` |
 | `ais_source` | — | Show ships: the `source` of the AIS integration's `geo_location` entities, e.g. `live_track_ships`. See [Ships](#ships-ais-optional) |
 | `stationary_ships` | `dim` | `show` \| `dim` \| `hide` — anchored/moored ships |
 | `stationary_speed` | `0.5` | Knots below which a ship counts as stationary (GPS jitter keeps moored ships at a few tenths of a knot, so not 0) |
@@ -236,7 +242,8 @@ Any of these works without `entity`, for a scope without aircraft.
 | `weather_entity` | — | `weather.*` entity for wind/temperature and the bezel wind arrow |
 | `show_sun` | `false` | Sun direction on the bezel ring |
 | `show_moon` | `false` | Moon direction and phase on the bezel ring (computed in the card) |
-| `debug` | `false` | On-screen viewport/size diagnostics |
+| `show_version` | `true` | Card version in small text below the scope (bottom right) |
+| `debug` | `false` | Diagnostics panel above the scope: what the card reads from each source and draws, every `geo_location` source in HA, centre and sizes |
 
 ## Examples
 
@@ -287,7 +294,7 @@ them by type (e.g. `H145`) like the FR24 site does, and keeps a stable
 anonymous track for them.
 
 **The card looks outdated after an update.**
-Compare the version in the map's bottom-right corner with the release you
+Compare the version below the scope (bottom right) with the release you
 installed. With manual installs, bump the `?v=` number on the resource URL;
 on the companion app also use *Reset frontend cache*. Marketplace (HACS)
 installs handle this automatically.
@@ -297,9 +304,18 @@ installs handle this automatically.
 `height_offset`. If there's still clipping or a large gap, tune
 `height_offset` — and set `debug: true` to see the measured sizes on screen.
 
+**Something doesn't show up and I can't tell why.**
+Set `debug: true`. The diagnostics panel above the scope lists, per source,
+what the card is set to read, how many entities it finds in Home Assistant
+and how many it draws — plus every `geo_location` source present, so the
+right `ais_source` / `lightning_source` value is easy to spot. Turn it off
+again when done.
+
 **How long is the trail?**
 `trail_length` × the integration's scan interval. One position is recorded
-per sensor update, starting when the aircraft enters your tracked area.
+per sensor update, starting when the aircraft enters your tracked area; older
+parts fade. A position jump the reported speed can't explain starts a fresh
+trail.
 
 **Blips jump between positions.**
 That's the sensor's update rhythm. Leave `smooth_motion: true` (default) to
@@ -318,7 +334,8 @@ isn't in the card's config, or the browser runs an older version of the card.
 Next, check Developer tools → States for `geo_location.vessel_*` entities: no
 entities means no Live Track Ships area is set up, or the free AIS sources
 have no receiver near you. Only ships inside the card's `radius_km` are drawn,
-and with `stationary_ships: hide` every moored boat is left out.
+and with `stationary_ships: hide` every moored boat is left out. `debug: true`
+shows the entity count the card finds for your `ais_source`.
 
 **Sound alerts don't play.**
 Browsers block audio until you've interacted with the page. Set

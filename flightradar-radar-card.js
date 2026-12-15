@@ -1,5 +1,5 @@
 /**
- * flightradar-radar-card v1.4.1
+ * flightradar-radar-card v1.4.2
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map,
@@ -45,7 +45,9 @@
  *                            # Esri's dark-gray canvas (no API key). Use e.g. a CARTO
  *                            # template with your own ?api_key=... if you prefer those.
  *   tile_attribution: '...'  # optional, attribution text shown for a custom tile_url
- *   debug: false             # optional, show viewport/size diagnostics in the readout
+ *   show_version: true       # optional, small card version text below the scope
+ *   debug: false             # optional, diagnostics panel: what the card reads from
+ *                            # each source, what it shows, centre, sizes
  *   ais_source: live_track_ships  # optional, also show ships: the `source` of the AIS
  *                            # integration's geo_location entities (LiveTrackShips:
  *                            # live_track_ships). With ais_source set, `entity` may be
@@ -85,7 +87,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.4.1';
+const CARD_VERSION = '1.4.2';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -447,12 +449,26 @@ const CARD_CSS = `
     filter: grayscale(.35) brightness(var(--map-brightness, ${DEFAULT_MAP_BRIGHTNESS})) sepia(.3) hue-rotate(var(--map-hue, 65deg)) saturate(2.6) contrast(1.1);
     background:#000;
   }
-  .leaflet-control-attribution{
-    background: rgba(0,0,0,.5) !important;
-    color:var(--muted) !important;
-    font-size:8px !important;
+  /* the square map's own corners are cut off by the round scope, so tile
+     credit and version sit in the wrap's free corners below the scope */
+  .corner-note{
+    position:absolute; bottom:0; max-width:40%;
+    font-size:9px; line-height:1.2; letter-spacing:.04em;
+    color:var(--muted); opacity:.75;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
   }
-  .leaflet-control-attribution a{ color:var(--soft) !important; }
+  .corner-note[hidden]{ display:none; }
+  .corner-note a{ color:var(--soft); }
+  #attrNote{ left:0; }
+  #versionNote{ right:0; }
+  .debug{
+    width:min(var(--radar-max, 100%), 100%, var(--radar-fit, 9999px));
+    font-size:10px; line-height:1.45; letter-spacing:.02em;
+    color:var(--soft); white-space:pre-wrap; word-break:break-word;
+    border:1px dashed rgba(var(--accent-rgb),.35); border-radius:6px; padding:6px 8px;
+  }
+  .debug[hidden]{ display:none; }
+  .debug b{ color:var(--green); font-weight:600; }
 
   .radar-tint{
     position:absolute; inset:0; border-radius:50%; pointer-events:none;
@@ -687,6 +703,7 @@ const EDITOR_SCHEMA = [
   { name: 'weather_entity', selector: { entity: { domain: 'weather' } } },
   { name: 'show_sun', selector: { boolean: {} } },
   { name: 'show_moon', selector: { boolean: {} } },
+  { name: 'show_version', selector: { boolean: {} } },
   { name: 'debug', selector: { boolean: {} } },
   { name: 'map_brightness', selector: { number: { min: 0.1, max: 1.5, step: 0.05, mode: 'slider' } } },
   { name: 'sweep_period', selector: { number: { min: 1, max: 20, step: 0.5, mode: 'slider' } } },
@@ -725,7 +742,8 @@ const EDITOR_LABELS = {
   weather_entity: 'Weather entity (wind + temperature)',
   show_sun: 'Show sun direction on the bezel',
   show_moon: 'Show moon direction and phase on the bezel',
-  debug: 'Show size diagnostics (troubleshooting)',
+  show_version: 'Show card version (small, below the scope)',
+  debug: 'Show diagnostics panel (troubleshooting)',
   map_brightness: 'Map brightness',
   sweep_period: 'Sweep period (seconds)',
   trail_length: 'Trail length (positions)',
@@ -764,6 +782,7 @@ const EDITOR_DEFAULTS = {
   lightning_max_age: DEFAULT_LIGHTNING_MAX_AGE_MIN,
   show_sun: false,
   show_moon: false,
+  show_version: true,
 };
 
 class FlightradarRadarCardEditor extends HTMLElement {
@@ -918,6 +937,7 @@ class FlightradarRadarCard extends HTMLElement {
         : (config.tile_url ? '' : DEFAULT_TILE_ATTRIBUTION),
       tile_subdomains: config.tile_subdomains || 'abc',
       debug: config.debug === true,
+      show_version: config.show_version !== false,
       ais_source: config.ais_source ? String(config.ais_source).trim() : '',
       stationary_ships: config.stationary_ships || 'dim',
       stationary_speed: Number(config.stationary_speed) >= 0 ? Number(config.stationary_speed) : DEFAULT_STATIONARY_SPEED_KTS,
@@ -937,7 +957,25 @@ class FlightradarRadarCard extends HTMLElement {
     }
   }
 
+  // Tile credit (bottom left) and card version (bottom right) in the free
+  // corners of the square around the round scope.
+  _renderNotes() {
+    const root = this.shadowRoot;
+    const cfg = this._config;
+    const attr = root && root.getElementById('attrNote');
+    const ver = root && root.getElementById('versionNote');
+    if (!attr || !ver || !cfg) return;
+    // tile_attribution may hold links; it comes from the dashboard config,
+    // the same trust Leaflet's attribution control gave it
+    attr.innerHTML = cfg.tile_attribution || '';
+    attr.hidden = !cfg.tile_attribution;
+    ver.textContent = `v${CARD_VERSION}`;
+    ver.title = `Flightradar Radar Card v${CARD_VERSION}`;
+    ver.hidden = !cfg.show_version;
+  }
+
   _applyConfigStyles() {
+    this._renderNotes();
     const cfg = this._config;
     const th = THEMES[cfg.theme] || THEMES.green;
     this._colors = {
@@ -1077,7 +1115,10 @@ class FlightradarRadarCard extends HTMLElement {
       this.style.removeProperty('--radar-fit');
       return;
     }
-    const h = window.innerHeight - cfg.height_offset;
+    // the diagnostics panel sits above the scope: leave room for it
+    const dbg = this.shadowRoot && this.shadowRoot.getElementById('debugReadout');
+    const dbgH = dbg && !dbg.hidden ? dbg.offsetHeight + 8 : 0;
+    const h = window.innerHeight - cfg.height_offset - dbgH;
     if (h > 100) this.style.setProperty('--radar-fit', `${h}px`);
   }
 
@@ -1334,17 +1375,7 @@ class FlightradarRadarCard extends HTMLElement {
             ageEl.classList.toggle('stale', stale);
           }
         }
-        const dbg = this.shadowRoot.getElementById('debugReadout');
-        if (dbg) {
-          const on = this._config && this._config.debug;
-          dbg.hidden = !on;
-          if (on) {
-            const frame = this.shadowRoot.getElementById('frame');
-            dbg.textContent = `DBG v${CARD_VERSION} · win ${window.innerWidth}x${window.innerHeight}`
-              + ` · fit ${this.style.getPropertyValue('--radar-fit') || 'none'}`
-              + ` · scope ${frame ? frame.offsetWidth : 0}px`;
-          }
-        }
+        this._renderDebug();
       }, 1000);
     }
     if (this._rafId == null) {
@@ -1396,7 +1427,7 @@ class FlightradarRadarCard extends HTMLElement {
             <span id="clock">--:--:--</span>
             <button class="sound-toggle" id="soundToggle" hidden></button>
           </div>
-          <div class="readout" id="debugReadout" hidden></div>
+          <div class="debug" id="debugReadout" hidden></div>
           <div class="radar-wrap">
             <div class="radar-frame" id="frame">
               <div id="map"></div>
@@ -1411,6 +1442,8 @@ class FlightradarRadarCard extends HTMLElement {
               <div class="rim-item sun" id="rimSun" hidden>${SUN_SVG}</div>
               <div class="rim-item moon" id="rimMoon" hidden></div>
             </div>
+            <div class="corner-note" id="attrNote" hidden></div>
+            <div class="corner-note" id="versionNote" hidden></div>
           </div>
         </div>
         <div class="panel">
@@ -1540,7 +1573,7 @@ class FlightradarRadarCard extends HTMLElement {
 
     const mapEl = this.shadowRoot.getElementById('map');
     this._map = L.map(mapEl, {
-      zoomControl: false, attributionControl: true, dragging: false,
+      zoomControl: false, attributionControl: false, dragging: false,
       scrollWheelZoom: false, doubleClickZoom: false, boxZoom: false,
       keyboard: false, touchZoom: false, tap: false,
       // fractional zoom so fitBounds makes the scope rim EXACTLY radius_km —
@@ -1557,11 +1590,8 @@ class FlightradarRadarCard extends HTMLElement {
       // there so Leaflet upscales instead of fetching 404s at tiny radii. A
       // custom provider is assumed to cover the full range.
       maxNativeZoom: usingDefaultTiles ? DEFAULT_TILE_MAX_NATIVE_ZOOM : 19,
-      // card version in the attribution so the running version is visible on
-      // devices without a dev console (wall tablets)
-      attribution: this._config.tile_attribution
-        ? `${this._config.tile_attribution} &middot; card v${CARD_VERSION}`
-        : `card v${CARD_VERSION}`,
+      // tile credit is drawn by _renderNotes below the scope instead: Leaflet
+      // puts it in the map's corner, which the round scope cuts off
     };
     // Only pass subdomains when the template actually uses {s}; Esri's does not.
     if (tileUrl.includes('{s}')) tileOpts.subdomains = this._config.tile_subdomains;
@@ -2011,6 +2041,105 @@ class FlightradarRadarCard extends HTMLElement {
         if (this._selectedId === id) this._selectedId = null;
       }
     }
+  }
+
+  // Diagnostics panel (debug: true): what the card is set to read, what it
+  // finds in HA and what it draws — refreshed every second.
+  _renderDebug() {
+    const root = this.shadowRoot;
+    const el = root && root.getElementById('debugReadout');
+    const cfg = this._config;
+    if (!el) return;
+    el.hidden = !(cfg && cfg.debug);
+    if (el.hidden) {
+      if (el.dataset.shown === '1') { el.dataset.shown = ''; this._updateFitHeight(); }
+      return;
+    }
+    const hass = this._hass;
+    const states = (hass && hass.states) || {};
+    const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const kinds = { air: 0, sea: 0, friend: 0 };
+    let lost = 0;
+    let stationary = 0;
+    for (const ac of this._aircraft.values()) {
+      kinds[ac.kind] = (kinds[ac.kind] || 0) + 1;
+      if (ac.lostAt) lost++;
+      if (ac.stationary) stationary++;
+    }
+    const wasHidden = el.dataset.shown !== '1';
+    el.dataset.shown = '1';
+    const lines = [];
+    const line = (label, text) => lines.push(`<b>${label}</b> ${text}`);
+    const center = this._center || this._resolveCenter();
+    const centerSrc = cfg.latitude != null && cfg.longitude != null ? 'card config' : 'HA home location';
+    line('CARD', `v${CARD_VERSION} · Leaflet ${LEAFLET_VERSION} · theme ${esc(cfg.theme)} · sweep ${cfg.sweep_period}s`
+      + ` · trail ${esc(cfg.trail_style)} ${cfg.trail_length} · smooth ${cfg.smooth_motion ? 'on' : 'off'}`
+      + ` · sound ${esc(cfg.sound_alerts)}${cfg.alert_distance_km ? ` · alert ${cfg.alert_distance_km} km` : ''}`);
+    line('CENTRE', center ? `${center.lat.toFixed(4)}, ${center.lon.toFixed(4)} (${centerSrc}) · range ${cfg.radius_km} km`
+      : 'unknown — waiting for HA location');
+    line('MAP', `${this._map ? 'ready' : 'not ready'} · tiles ${cfg.tile_url === DEFAULT_TILE_URL ? 'Esri dark gray' : 'custom'}`);
+    if (cfg.entity) {
+      const st = states[cfg.entity];
+      const age = this._lastDataTs ? this._fmtAge(Math.max(0, Math.round((Date.now() - this._lastDataTs) / 1000))) : '—';
+      line('FLIGHTS', st
+        ? `${esc(cfg.entity)} → ${this._lastFlightCount || 0} reported · ${kinds.air} on scope · data ${String(age).toLowerCase()} old`
+        : `${esc(cfg.entity)} → entity not found`);
+    } else {
+      line('FLIGHTS', 'off (no entity)');
+    }
+    // every geo_location source present, so the right ais_source /
+    // lightning_source value is easy to find
+    const sources = {};
+    for (const id in states) {
+      if (!id.startsWith('geo_location.')) continue;
+      const src = states[id].attributes && states[id].attributes.source;
+      if (src) sources[src] = (sources[src] || 0) + 1;
+    }
+    const srcText = Object.keys(sources).length
+      ? Object.entries(sources).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${esc(k)} (${n})`).join(', ')
+      : 'none';
+    if (cfg.ais_source) {
+      const n = sources[cfg.ais_source] || 0;
+      line('SHIPS', `source ${esc(cfg.ais_source)} → ${n} entities · ${kinds.sea} on scope`
+        + ` (${stationary} stationary, mode ${esc(cfg.stationary_ships)} below ${cfg.stationary_speed} kn)`
+        + (n ? '' : ' — no geo_location with this source'));
+    } else {
+      line('SHIPS', 'off (no ais_source)');
+    }
+    if (cfg.lightning_source) {
+      const n = sources[cfg.lightning_source] || 0;
+      line('LIGHTNING', `source ${esc(cfg.lightning_source)} → ${n} entities · ${this._strikes.size} on scope`
+        + ` (last ${cfg.lightning_max_age} min)` + (n ? '' : ' — no geo_location with this source'));
+    } else {
+      line('LIGHTNING', 'off (no lightning_source)');
+    }
+    line('GEO SOURCES', srcText);
+    if (cfg.friendly_entities.length) {
+      const parts = cfg.friendly_entities.map((id) => {
+        const st = states[id];
+        if (!st) return `${esc(id)} not found`;
+        const a = st.attributes || {};
+        if (num(a.latitude) == null || num(a.longitude) == null) return `${esc(id)} no GPS`;
+        return `${esc(id)} ${this._aircraft.has(`own-${id}`) ? 'on scope' : 'outside range'}`;
+      });
+      line('FRIENDS', parts.join(' · '));
+    } else {
+      line('FRIENDS', 'off');
+    }
+    const w = cfg.weather_entity ? states[cfg.weather_entity] : null;
+    const sky = [
+      cfg.weather_entity ? `weather ${esc(cfg.weather_entity)} ${w ? `ok (bearing ${w.attributes.wind_bearing ?? '—'}, speed ${w.attributes.wind_speed ?? '—'})` : 'not found'}` : 'weather off',
+      cfg.show_sun ? `sun ${states['sun.sun'] ? 'ok' : 'sun.sun not found'}` : 'sun off',
+      cfg.show_moon ? `moon ${this._rimMoon ? 'computed' : 'waiting'}` : 'moon off',
+    ];
+    line('SKY', sky.join(' · '));
+    if (lost) line('LINGERING', `${lost} contacts dropped by their source, fading out`);
+    const frame = root.getElementById('frame');
+    line('SIZE', `window ${window.innerWidth}×${window.innerHeight} · fit ${this.style.getPropertyValue('--radar-fit') || 'none'}`
+      + ` · scope ${frame ? frame.offsetWidth : 0}px`);
+    const prevH = el.offsetHeight;
+    el.innerHTML = lines.join('\n');
+    if (wasHidden || el.offsetHeight !== prevH) this._updateFitHeight();
   }
 
   _fmtAge(sec) {
