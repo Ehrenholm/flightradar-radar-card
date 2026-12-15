@@ -1,5 +1,5 @@
 /**
- * flightradar-radar-card v1.4.2
+ * flightradar-radar-card v1.4.3
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map,
@@ -87,7 +87,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.4.2';
+const CARD_VERSION = '1.4.3';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -1331,7 +1331,11 @@ class FlightradarRadarCard extends HTMLElement {
   connectedCallback() {
     this._connected = true;
     ensureFontLoaded();
-    if (!this.shadowRoot.firstChild) this._buildDom();
+    // Build once, tracked by our own flag. Checking shadowRoot.firstChild is not
+    // enough: card-mod appends a <card-mod> element to every card's shadow root
+    // shortly after creation, and when the view connects the card later than
+    // that (masonry on a hard reload) the scope was never built: issue #1.
+    if (!this._domBuilt) this._buildDom();
     if (!this._onWindowResize) {
       this._onWindowResize = () => this._updateFitHeight();
       window.addEventListener('resize', this._onWindowResize);
@@ -1400,6 +1404,7 @@ class FlightradarRadarCard extends HTMLElement {
   // ---- DOM skeleton ----
 
   _buildDom() {
+    this._domBuilt = true;
     const root = this.shadowRoot;
 
     const style = document.createElement('style');
