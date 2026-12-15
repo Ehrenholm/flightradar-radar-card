@@ -40,7 +40,9 @@ wind, sun and moon on the bezel ring.
 - Contacts board: altitude/speed/range plus airline, model, registration and
   route (ships: type, length, destination; friends: home/away and last seen);
   click a row or a blip to select — shows an ATC data tag on the scope and the
-  photo in the panel
+  photo in the panel. Beside the scope it grows to the scope's height before
+  it scrolls, and toggle buttons switch each kind of traffic (aircraft, ships,
+  buses, metro, trains…) on and off on the card
 - Helicopters drawn as circle glyphs (detected from aircraft type)
 - Optional ships from AIS (e.g. Live Track Ships): hull glyphs turned to
   their heading, anchored/moored ships drawn as an anchor and dimmed or hidden
@@ -62,7 +64,8 @@ wind, sun and moon on the bezel ring.
 - Sizes itself to the dashboard column **and** the screen height (wall-tablet
   friendly, works in old Android WebViews); proximity alert, startup
   animation, and more — all configurable
-- Visual config editor for every option except the tile settings (YAML only);
+- Visual config editor for every option, grouped in sections (aircraft and
+  area, ships, public transport, lightning, contacts, alerts, look…);
   the running version is shown small below the scope, and `debug: true` opens
   a diagnostics panel
 
@@ -175,35 +178,48 @@ GTFS Regional operators).
 1. Install Trafiklab Live Vehicles from the Marketplace and add an area. It
    creates a sensor `sensor.<area>_vehicles_in_area` and one `geo_location`
    entity per vehicle.
-2. Point the card at that sensor. On its own:
-
-```yaml
-type: custom:flightradar-radar-card
-entity: sensor.near_home_vehicles_in_area
-```
-
-The card then takes the centre (the area's zone) and the radius from the
-sensor, and shows speeds in km/h; `latitude`, `longitude`, `radius_km` and
-`speed_unit` still override them. Next to aircraft, use `transit_entity`
-instead; the scope keeps FR24's centre and `radius_km`:
+2. Add `transit_source` to the card, the same way as `ais_source` and
+   `lightning_source`:
 
 ```yaml
 type: custom:flightradar-radar-card
 entity: sensor.flightradar24_current_in_area
-transit_entity: sensor.near_home_vehicles_in_area
+radius_km: 20
+transit_source: trafiklab_vehicles
+```
+
+Leave out `entity` for a public-transport scope. Like ships and lightning,
+vehicles are drawn inside the card's own `radius_km` around its centre (HA
+home, or `latitude` / `longitude`), so set `radius_km` to suit, e.g. 3 km
+for the buses near home, and `speed_unit: kmh`:
+
+```yaml
+type: custom:flightradar-radar-card
+transit_source: trafiklab_vehicles
+radius_km: 3
 speed_unit: kmh
 ```
+
+The integration's own area only decides which vehicles it fetches: make it at
+least as large as the scope.
 
 Each vehicle is drawn as a glyph for its mode (bus, metro, train, tram,
 ferry), turned to its bearing, labelled with its line. The board shows line,
 mode, speed and range, and with `show_details` the destination, occupancy and
 train number where the operator publishes them. A vehicle whose line isn't
-known yet shows the end of its vehicle id (`#4720`). Buses come and go all day,
-so they never ping and never trigger the proximity alert. Vehicles update
+known yet shows the end of its vehicle id (`#4720`). Vehicles have no trails
+(a busy street would turn into scribbles); `transit_trails: true` turns them
+on. Buses come and go all day, so they never ping and never trigger the
+proximity alert. Vehicles update
 together once per scan interval (90 s by default); between updates the card
 glides them along for at most about one interval, since they stop often. The
 readout shows `TRANSIT` with the number of vehicles, or a red `OFFLINE` /
-`ERROR` when the area sensor reports a problem (hover it for the error).
+`ERROR` when an area sensor of the integration reports a problem (hover it
+for the error). The card finds those sensors by itself.
+
+Configs from v1.5.0 still work: `transit_entity: sensor.<area>_vehicles_in_area`,
+or that sensor as `entity`, both mean `transit_source: trafiklab_vehicles`
+(the scope now uses the card's own centre and `radius_km` for them too).
 
 ## Lightning, friends, weather (optional)
 
@@ -251,12 +267,12 @@ Any of these works without `entity`, for a scope without aircraft.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `entity` | — (required unless `transit_entity`, `ais_source`, `lightning_source` or `friendly_entities` is set) | FR24 "current in area" sensor, or a Trafiklab `*_vehicles_in_area` sensor for a public-transport scope. See [Public transport](#public-transport-trafiklab-optional) |
-| `transit_entity` | — | Trafiklab `*_vehicles_in_area` sensor, to show public transport next to aircraft |
-| `radius_km` | `40` (Trafiklab only: the area's radius) | Scope range; match your FR24 integration radius (not readable from the sensor) |
-| `latitude` / `longitude` | HA home (Trafiklab only: the area's zone) | Scope center |
+| `entity` | — (required unless `ais_source`, `transit_source`, `lightning_source` or `friendly_entities` is set) | FR24 "current in area" sensor |
+| `radius_km` | `40` | Scope range; match your FR24 integration radius (not readable from the sensor) |
+| `latitude` / `longitude` | HA home | Scope center |
 | `site_label` | HA location name | Top-left readout text |
 | `contacts_position` | `right` | `right` \| `left` \| `bottom` \| `none` |
+| `show_filters` | `true` | Toggle buttons in the contacts panel to hide or show each kind of traffic (shown when there are two or more); remembered per browser |
 | `theme` | `green` | `green` \| `amber` \| `blue` |
 | `map_brightness` | `0.55` | 0–1.5, higher = more visible basemap |
 | `sweep_period` | `4` | Seconds per sweep revolution (blip decay follows) |
@@ -274,7 +290,7 @@ Any of these works without `entity`, for a scope without aircraft.
 | `alert_distance_km` | `0` | Pulse blips closer than this (0 = off) |
 | `sound_alerts` | `none` | `none` \| `new_contact` \| `proximity` \| `all` — synthesized pings; the speaker toggle on the scope is hidden when `none` |
 | `stale_after` | `120` | Seconds without a sensor update, **while aircraft are present**, before the readout shows a red STALE warning (0 = off). An empty sky never counts as stale — the FR24 integration stops writing state when nothing changes |
-| `speed_unit` | `kts` (Trafiklab only: `kmh`) | `kts` \| `kmh` |
+| `speed_unit` | `kts` | `kts` \| `kmh` |
 | `altitude_unit` | `ft` | `ft` \| `m` |
 | `tile_url` | Esri dark-gray | Basemap tile template. Defaults to Esri's dark-gray canvas (no API key). Override to use another provider — e.g. a CARTO template carrying your own `?api_key=…` |
 | `tile_attribution` | `Tiles © Esri` | Credit for a custom `tile_url`, shown small below the scope (bottom left) |
@@ -282,6 +298,8 @@ Any of these works without `entity`, for a scope without aircraft.
 | `ais_source` | — | Show ships: the `source` of the AIS integration's `geo_location` entities, e.g. `live_track_ships`. See [Ships](#ships-ais-optional) |
 | `stationary_ships` | `dim` | `show` \| `dim` \| `hide` — anchored/moored ships |
 | `stationary_speed` | `0.5` | Knots below which a ship counts as stationary (GPS jitter keeps moored ships at a few tenths of a knot, so not 0) |
+| `transit_source` | — | Show public transport: the `source` of the Trafiklab Live Vehicles integration's `geo_location` entities, `trafiklab_vehicles`. See [Public transport](#public-transport-trafiklab-optional) |
+| `transit_trails` | `false` | Trails behind public-transport vehicles |
 | `lightning_source` | — | Show lightning: the `source` of the strikes' `geo_location` entities, e.g. `blitzortung` |
 | `lightning_max_age` | `30` | Minutes a strike stays on the scope, fading |
 | `friendly_entities` | — | List of `person.*` / `device_tracker.*` entities drawn as friendly blips |
@@ -384,11 +402,12 @@ and with `stationary_ships: hide` every moored boat is left out. `debug: true`
 shows the entity count the card finds for your `ais_source`.
 
 **No buses or trains show up.**
-`debug: true` shows a `TRANSIT` line: whether the area sensor is found and
-available, its operator, centre and radius, how many vehicles the integration
-has and how many are on the scope. No vehicles at all means the integration
-has none yet: check its sensor and the HA log. Vehicles of another operator
-than the area sensor's are left out.
+`debug: true` shows a `TRANSIT` line: how many vehicle entities the card finds
+for your `transit_source`, how many are on the scope, and the integration's
+area sensors with their state and errors. No vehicles at all means the
+integration has none yet: check its sensor and the HA log. Only vehicles
+inside the card's `radius_km` are drawn, and a type switched off with a
+toggle button in the contacts panel stays hidden until you switch it on.
 
 **Sound alerts don't play.**
 Browsers block audio until you've interacted with the page. Set

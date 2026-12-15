@@ -1,5 +1,5 @@
 /**
- * flightradar-radar-card v1.5.0
+ * flightradar-radar-card v1.6.0
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map,
@@ -47,6 +47,8 @@
  *                            # template with your own ?api_key=... if you prefer those.
  *   tile_attribution: '...'  # optional, attribution text shown for a custom tile_url
  *   show_version: true       # optional, small card version text below the scope
+ *   show_filters: true       # optional, toggle buttons in the contacts panel to hide or
+ *                            # show each kind of traffic (when there are two or more)
  *   debug: false             # optional, diagnostics panel: what the card reads from
  *                            # each source, what it shows, centre, sizes
  *   ais_source: live_track_ships  # optional, also show ships: the `source` of the AIS
@@ -55,10 +57,11 @@
  *                            # left out for a ships-only scope
  *   stationary_ships: dim    # optional: show | dim | hide — anchored/moored ships
  *   stationary_speed: 0.5    # optional, knots below which a ship counts as stationary
- *   transit_entity: sensor.near_home_vehicles_in_area  # optional, public transport
- *                            # from the Trafiklab Live Vehicles integration (its area
- *                            # sensor). Given as `entity` instead, it makes a transit-only
- *                            # scope centred on the area, with its radius, in km/h
+ *   transit_source: trafiklab_vehicles  # optional, also show public transport: the
+ *                            # `source` of the Trafiklab Live Vehicles integration's
+ *                            # geo_location entities. With it set, `entity` may be left
+ *                            # out for a public-transport scope
+ *   transit_trails: false    # optional, trails behind public-transport vehicles
  *   lightning_source: blitzortung  # optional, lightning strikes from the Blitzortung
  *                            # integration's geo_location entities
  *   lightning_max_age: 30    # optional, minutes a strike stays on the scope (fading)
@@ -73,6 +76,8 @@
  * Emergency squawks (7700/7600/7500) always paint red, pulse, and sort first.
  * Helicopters are drawn as circle blips (detected from aircraft code/model).
  * Click a blip or a contact row to select it: shows an ATC-style data tag.
+ * Older names still read: `transit_entity: sensor.<area>_vehicles_in_area`, or that
+ * sensor as `entity`, both mean `transit_source: trafiklab_vehicles`.
  */
 
 const LEAFLET_VERSION = '1.9.4';
@@ -92,7 +97,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.5.0';
+const CARD_VERSION = '1.6.0';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -253,7 +258,11 @@ const OCCUPANCY_TEXT = {
   not_boardable: 'not boardable',
 };
 
+// filter-toggle order for public transport
+const TRANSIT_FILTER_ORDER = ['bus', 'tram', 'metro', 'train', 'ferry', 'other'];
+
 // an area sensor of the integration, whatever its entity id was renamed to
+// (an unavailable sensor has no attributes: only its usual id gives it away)
 function isTransitAreaState(st) {
   const a = (st && st.attributes) || {};
   return a.operator != null && a.radius_km != null && !Array.isArray(a.flights);
@@ -703,6 +712,24 @@ const CARD_CSS = `
   }
   .panel h2 small{ color:var(--muted); text-transform:none; letter-spacing:0; display:block; margin-top:2px; font-size:10px;}
   .contact-list{ list-style:none; margin:0; padding:0; max-height:420px; overflow:auto; }
+  /* beside the scope, the panel may grow to the scope column's height and
+     scroll inside it (--panel-max is measured in JS) */
+  .panel{ display:flex; flex-direction:column; box-sizing:border-box; }
+  .panel > *{ flex:none; }
+  .panel.beside{ max-height:var(--panel-max, none); }
+  .panel.beside .contact-list{ max-height:none; flex:1 1 auto; min-height:60px; }
+  .filters{ display:flex; flex-wrap:wrap; gap:4px; margin:-2px 0 10px; }
+  .filters[hidden]{ display:none; }
+  .filter-chip{
+    all:unset; cursor:pointer; font-family:var(--mono); font-size:9.5px; letter-spacing:.08em;
+    padding:2px 7px; border-radius:9px; color:var(--green);
+    border:1px solid rgba(var(--accent-rgb),.45); background:rgba(var(--accent-rgb),.12);
+  }
+  .filter-chip.off{
+    color:var(--muted); border-color:rgba(var(--accent-rgb),.18); background:transparent;
+    text-decoration:line-through;
+  }
+  .filter-chip:focus-visible{ box-shadow:0 0 0 1px rgba(var(--accent-rgb),.6); }
   .contact-row{
     all:unset;
     display:block; width:100%;
@@ -751,50 +778,103 @@ function toRad(d) { return d * Math.PI / 180; }
 
 // ---- Visual config editor (rendered by HA's card editor dialog via ha-form) ----
 
+// Grouped in collapsible sections (flatten: the options stay top-level in
+// the card config). Every option is here except none.
+const edSelect = (opts) => ({ select: { mode: 'dropdown', options: opts.map((v) => ({ value: v, label: v })) } });
+const edBox = (min, max, step) => ({ number: { min, max, step, mode: 'box' } });
+const edGroup = (name, schema, expanded = false) => ({ type: 'expandable', name, flatten: true, expanded, title: EDITOR_GROUPS[name], schema });
+const EDITOR_GROUPS = {
+  g_source: 'Aircraft and scope area',
+  g_ships: 'Ships (AIS)',
+  g_transit: 'Public transport (Trafiklab)',
+  g_lightning: 'Lightning',
+  g_extras: 'Friends, weather, sun and moon',
+  g_contacts: 'Contacts panel',
+  g_motion: 'Blips, motion and trails',
+  g_alerts: 'Alerts',
+  g_look: 'Look',
+  g_size: 'Size',
+  g_tiles: 'Map tiles',
+  g_debug: 'Troubleshooting',
+};
 const EDITOR_SCHEMA = [
-  { name: 'entity', selector: { entity: { domain: 'sensor' } } },
-  { name: 'transit_entity', selector: { entity: { domain: 'sensor' } } },
-  { name: 'radius_km', selector: { number: { min: 1, max: 500, step: 1, mode: 'box' } } },
-  { name: 'contacts_position', selector: { select: { mode: 'dropdown', options: CONTACTS_POSITIONS.map((v) => ({ value: v, label: v })) } } },
-  { name: 'theme', selector: { select: { mode: 'dropdown', options: Object.keys(THEMES).map((v) => ({ value: v, label: v })) } } },
-  { name: 'show_details', selector: { boolean: {} } },
-  { name: 'show_photo', selector: { boolean: {} } },
-  { name: 'smooth_motion', selector: { boolean: {} } },
-  { name: 'trail_style', selector: { select: { mode: 'dropdown', options: TRAIL_STYLES.map((v) => ({ value: v, label: v })) } } },
-  { name: 'show_ring_labels', selector: { boolean: {} } },
-  { name: 'startup_animation', selector: { boolean: {} } },
-  { name: 'alert_distance_km', selector: { number: { min: 0, max: 200, step: 1, mode: 'box' } } },
-  { name: 'linger_time', selector: { number: { min: 0, max: 300, step: 5, mode: 'box' } } },
-  { name: 'sound_alerts', selector: { select: { mode: 'dropdown', options: SOUND_MODES.map((v) => ({ value: v, label: v })) } } },
-  { name: 'stale_after', selector: { number: { min: 0, max: 3600, step: 10, mode: 'box' } } },
-  { name: 'speed_unit', selector: { select: { mode: 'dropdown', options: SPEED_UNITS.map((v) => ({ value: v, label: v })) } } },
-  { name: 'altitude_unit', selector: { select: { mode: 'dropdown', options: ALTITUDE_UNITS.map((v) => ({ value: v, label: v })) } } },
-  { name: 'ais_source', selector: { text: {} } },
-  { name: 'stationary_ships', selector: { select: { mode: 'dropdown', options: STATIONARY_MODES.map((v) => ({ value: v, label: v })) } } },
-  { name: 'stationary_speed', selector: { number: { min: 0, max: 5, step: 0.1, mode: 'box' } } },
-  { name: 'lightning_source', selector: { text: {} } },
-  { name: 'lightning_max_age', selector: { number: { min: 1, max: 1440, step: 1, mode: 'box' } } },
-  { name: 'friendly_entities', selector: { entity: { multiple: true, domain: ['person', 'device_tracker'] } } },
-  { name: 'weather_entity', selector: { entity: { domain: 'weather' } } },
-  { name: 'show_sun', selector: { boolean: {} } },
-  { name: 'show_moon', selector: { boolean: {} } },
-  { name: 'show_version', selector: { boolean: {} } },
-  { name: 'debug', selector: { boolean: {} } },
-  { name: 'map_brightness', selector: { number: { min: 0.1, max: 1.5, step: 0.05, mode: 'slider' } } },
-  { name: 'sweep_period', selector: { number: { min: 1, max: 20, step: 0.5, mode: 'slider' } } },
-  { name: 'trail_length', selector: { number: { min: 1, max: 500, step: 1, mode: 'box' } } },
-  { name: 'max_diameter', selector: { number: { min: 0, max: 2000, step: 10, mode: 'box' } } },
-  { name: 'fit_height', selector: { boolean: {} } },
-  { name: 'height_offset', selector: { number: { min: 0, max: 600, step: 10, mode: 'box' } } },
-  { name: 'site_label', selector: { text: {} } },
-  { name: 'latitude', selector: { number: { min: -90, max: 90, step: 'any', mode: 'box' } } },
-  { name: 'longitude', selector: { number: { min: -180, max: 180, step: 'any', mode: 'box' } } },
+  edGroup('g_source', [
+    { name: 'entity', selector: { entity: { domain: 'sensor' } } },
+    { name: 'radius_km', selector: edBox(1, 500, 1) },
+    { name: 'latitude', selector: { number: { min: -90, max: 90, step: 'any', mode: 'box' } } },
+    { name: 'longitude', selector: { number: { min: -180, max: 180, step: 'any', mode: 'box' } } },
+    { name: 'site_label', selector: { text: {} } },
+  ], true),
+  edGroup('g_ships', [
+    { name: 'ais_source', selector: { text: {} } },
+    { name: 'stationary_ships', selector: edSelect(STATIONARY_MODES) },
+    { name: 'stationary_speed', selector: { number: { min: 0, max: 5, step: 0.1, mode: 'box' } } },
+  ]),
+  edGroup('g_transit', [
+    { name: 'transit_source', selector: { text: {} } },
+    { name: 'transit_trails', selector: { boolean: {} } },
+  ]),
+  edGroup('g_lightning', [
+    { name: 'lightning_source', selector: { text: {} } },
+    { name: 'lightning_max_age', selector: edBox(1, 1440, 1) },
+  ]),
+  edGroup('g_extras', [
+    { name: 'friendly_entities', selector: { entity: { multiple: true, domain: ['person', 'device_tracker'] } } },
+    { name: 'weather_entity', selector: { entity: { domain: 'weather' } } },
+    { name: 'show_sun', selector: { boolean: {} } },
+    { name: 'show_moon', selector: { boolean: {} } },
+  ]),
+  edGroup('g_contacts', [
+    { name: 'contacts_position', selector: edSelect(CONTACTS_POSITIONS) },
+    { name: 'show_filters', selector: { boolean: {} } },
+    { name: 'show_details', selector: { boolean: {} } },
+    { name: 'show_photo', selector: { boolean: {} } },
+    { name: 'speed_unit', selector: edSelect(SPEED_UNITS) },
+    { name: 'altitude_unit', selector: edSelect(ALTITUDE_UNITS) },
+  ]),
+  edGroup('g_motion', [
+    { name: 'smooth_motion', selector: { boolean: {} } },
+    { name: 'trail_style', selector: edSelect(TRAIL_STYLES) },
+    { name: 'trail_length', selector: edBox(1, 500, 1) },
+    { name: 'linger_time', selector: edBox(0, 300, 5) },
+  ]),
+  edGroup('g_alerts', [
+    { name: 'alert_distance_km', selector: edBox(0, 200, 1) },
+    { name: 'sound_alerts', selector: edSelect(SOUND_MODES) },
+    { name: 'stale_after', selector: edBox(0, 3600, 10) },
+  ]),
+  edGroup('g_look', [
+    { name: 'theme', selector: edSelect(Object.keys(THEMES)) },
+    { name: 'map_brightness', selector: { number: { min: 0.1, max: 1.5, step: 0.05, mode: 'slider' } } },
+    { name: 'sweep_period', selector: { number: { min: 1, max: 20, step: 0.5, mode: 'slider' } } },
+    { name: 'show_ring_labels', selector: { boolean: {} } },
+    { name: 'startup_animation', selector: { boolean: {} } },
+    { name: 'show_version', selector: { boolean: {} } },
+  ]),
+  edGroup('g_size', [
+    { name: 'max_diameter', selector: edBox(0, 2000, 10) },
+    { name: 'fit_height', selector: { boolean: {} } },
+    { name: 'height_offset', selector: edBox(0, 600, 10) },
+  ]),
+  edGroup('g_tiles', [
+    { name: 'tile_url', selector: { text: {} } },
+    { name: 'tile_attribution', selector: { text: {} } },
+    { name: 'tile_subdomains', selector: { text: {} } },
+  ]),
+  edGroup('g_debug', [
+    { name: 'debug', selector: { boolean: {} } },
+  ]),
 ];
 
 const EDITOR_LABELS = {
-  entity: 'Entity (FR24 current-in-area sensor, or a Trafiklab vehicles-in-area sensor)',
-  transit_entity: 'Public transport: Trafiklab vehicles-in-area sensor (next to FR24)',
-  radius_km: 'Radius (km): match your FR24 integration (a Trafiklab-only card reads it from the sensor)',
+  entity: 'Aircraft: FR24 current-in-area sensor (empty = no aircraft)',
+  transit_source: 'Public transport: source (trafiklab_vehicles, empty = off)',
+  transit_trails: 'Trails behind public-transport vehicles',
+  show_filters: 'Toggle buttons per traffic type in the panel',
+  tile_url: 'Tile URL template (empty = Esri dark gray)',
+  tile_attribution: 'Tile credit shown below the scope',
+  tile_subdomains: 'Tile subdomains (for {s} in the URL)',
+  radius_km: 'Radius (km), match your FR24 integration',
   contacts_position: 'Contacts panel position',
   theme: 'Color theme',
   show_details: 'Show aircraft details in contacts (model, route…)',
@@ -859,16 +939,9 @@ const EDITOR_DEFAULTS = {
   show_sun: false,
   show_moon: false,
   show_version: true,
+  show_filters: true,
+  transit_trails: false,
 };
-
-// a card whose only area source is a Trafiklab area sensor: it takes centre,
-// radius and km/h from that sensor unless the config sets them
-function transitOnlyConfig(config, hass) {
-  const c = config || {};
-  const isArea = (id) => !!id && (TRANSIT_AREA_RE.test(id) || isTransitAreaState(hass && hass.states[id]));
-  if (c.entity && !isArea(c.entity)) return false;
-  return !!(c.transit_entity || c.entity) && !c.ais_source;
-}
 
 class FlightradarRadarCardEditor extends HTMLElement {
   setConfig(config) {
@@ -885,7 +958,7 @@ class FlightradarRadarCardEditor extends HTMLElement {
     if (!this._hass || !this._config) return;
     if (!this._form) {
       this._form = document.createElement('ha-form');
-      this._form.computeLabel = (schema) => EDITOR_LABELS[schema.name] || schema.name;
+      this._form.computeLabel = (schema) => schema.title || EDITOR_LABELS[schema.name] || schema.name;
       this._form.addEventListener('value-changed', (ev) => {
         ev.stopPropagation();
         const value = ev.detail.value || {};
@@ -901,12 +974,7 @@ class FlightradarRadarCardEditor extends HTMLElement {
     }
     this._form.hass = this._hass;
     this._form.schema = EDITOR_SCHEMA;
-    const defaults = { ...EDITOR_DEFAULTS };
-    if (transitOnlyConfig(this._config, this._hass)) {
-      delete defaults.radius_km;
-      delete defaults.speed_unit;
-    }
-    this._form.data = { ...defaults, ...this._config };
+    this._form.data = { ...EDITOR_DEFAULTS, ...this._config };
   }
 }
 
@@ -951,6 +1019,77 @@ class FlightradarRadarCard extends HTMLElement {
       friend: `rgb(${THEMES.green.friendRgb})`,
     };
     this._strikes = new Map(); // geo_location entity id -> { time, dist, marker }
+    this._hidden = new Set(); // traffic types switched off with the panel toggles
+    this._seenModes = new Set(); // public-transport modes seen, for the toggles
+  }
+
+  // ---- Traffic-type toggles (panel buttons, remembered per browser) ----
+
+  _hiddenKey() {
+    const cfg = this._config;
+    return `flightradar-radar-card:hidden:${[cfg.entity, cfg.ais_source, cfg.transit_source,
+      cfg.lightning_source, cfg.friendly_entities.join(',')].join('|')}`;
+  }
+
+  _loadHidden() {
+    try {
+      const raw = localStorage.getItem(this._hiddenKey());
+      this._hidden = new Set(raw ? JSON.parse(raw) : []);
+    } catch (e) {
+      this._hidden = new Set();
+    }
+  }
+
+  _filterKey(ac) {
+    if (ac.kind === 'transit') return ac.mode === 'unknown' ? 'other' : ac.mode;
+    return ac.kind === 'friend' ? 'own' : ac.kind;
+  }
+
+  _isHidden(ac) {
+    return this._hidden.size > 0 && this._hidden.has(this._filterKey(ac));
+  }
+
+  _renderFilters() {
+    const el = this.shadowRoot && this.shadowRoot.getElementById('filters');
+    const cfg = this._config;
+    if (!el || !cfg) return;
+    const chips = [];
+    if (cfg.entity) chips.push(['air', 'AIR']);
+    if (cfg.ais_source) chips.push(['sea', 'SEA']);
+    if (cfg.transit_source) {
+      for (const m of TRANSIT_FILTER_ORDER) if (this._seenModes.has(m)) chips.push([m, TRANSIT_MODE_TEXT[m]]);
+    }
+    if (cfg.friendly_entities.length) chips.push(['own', 'OWN']);
+    if (cfg.lightning_source) chips.push(['lightning', '⚡']);
+    const show = cfg.show_filters && chips.length > 1;
+    const sig = show ? chips.map(([k]) => `${k}${this._hidden.has(k) ? '-' : '+'}`).join(' ') : '';
+    el.hidden = !show;
+    if (el.dataset.sig === sig) return;
+    el.dataset.sig = sig;
+    el.textContent = '';
+    for (const [key, label] of chips) {
+      if (!show) break;
+      const b = document.createElement('button');
+      const off = this._hidden.has(key);
+      b.className = `filter-chip${off ? ' off' : ''}`;
+      b.textContent = label;
+      b.title = `${off ? 'Show' : 'Hide'} ${key === 'lightning' ? 'lightning' : label.toLowerCase()}`;
+      b.setAttribute('aria-pressed', String(!off));
+      b.addEventListener('click', () => this._toggleHidden(key));
+      el.appendChild(b);
+    }
+  }
+
+  _toggleHidden(key) {
+    if (this._hidden.has(key)) this._hidden.delete(key); else this._hidden.add(key);
+    try {
+      localStorage.setItem(this._hiddenKey(), JSON.stringify([...this._hidden]));
+    } catch (e) { /* private mode: the toggle lasts until reload */ }
+    const sel = this._aircraft.get(this._selectedId);
+    if (sel && this._isHidden(sel)) this._selectedId = null;
+    for (const ac of this._aircraft.values()) if (ac.dots) this._refreshTrailDots(ac);
+    this._updateStrikes();
+    this._renderContacts(); // also redraws the toggles
   }
 
   // ---- Lovelace API ----
@@ -963,11 +1102,15 @@ class FlightradarRadarCard extends HTMLElement {
     const states = hass?.states || {};
     const entity = Object.keys(states).find((id) => id.startsWith('sensor.flightradar24'));
     if (!entity) {
-      // no FR24: a Trafiklab area sensor makes a public-transport scope
+      // no FR24 but Trafiklab: a public-transport scope with the area's radius
       const area = Object.keys(states).find((id) => id.startsWith('sensor.') && isTransitAreaState(states[id]));
       if (area) {
-        const { radius_km, speed_unit, ...rest } = EDITOR_DEFAULTS;
-        return { entity: area, ...rest };
+        return {
+          ...EDITOR_DEFAULTS,
+          transit_source: TRANSIT_SOURCE,
+          radius_km: num(states[area].attributes.radius_km) || DEFAULT_RADIUS_KM,
+          speed_unit: 'kmh',
+        };
       }
     }
     return {
@@ -978,21 +1121,20 @@ class FlightradarRadarCard extends HTMLElement {
 
   setConfig(config) {
     const friends = config && config.friendly_entities;
-    if (!config || (!config.entity && !config.transit_entity && !config.ais_source && !config.lightning_source
-      && !(Array.isArray(friends) ? friends.length : friends))) {
-      throw new Error('flightradar-radar-card: "entity" is required (e.g. sensor.flightradar24_current_in_area), or at least one of "transit_entity", "ais_source", "lightning_source", "friendly_entities"');
+    if (!config || (!config.entity && !config.transit_source && !config.transit_entity && !config.ais_source
+      && !config.lightning_source && !(Array.isArray(friends) ? friends.length : friends))) {
+      throw new Error('flightradar-radar-card: "entity" is required (e.g. sensor.flightradar24_current_in_area), or at least one of "ais_source", "transit_source", "lightning_source", "friendly_entities"');
     }
     this._rawConfig = config;
-    // entity may name a Trafiklab area sensor instead of FR24: then it is the
-    // transit source (by its usual id here, by its attributes once hass is in)
     let entity = config.entity ? String(config.entity) : '';
-    let transitEntity = config.transit_entity ? String(config.transit_entity) : '';
-    if (entity && !transitEntity && (TRANSIT_AREA_RE.test(entity)
-      || (this._transitAreaIds && this._transitAreaIds.has(entity)))) {
-      transitEntity = entity;
+    let transitSource = config.transit_source ? String(config.transit_source).trim() : '';
+    // older names (v1.5.0): transit_entity, or a Trafiklab area sensor as
+    // entity (by its usual id here, by its attributes once hass is in)
+    if (!transitSource && config.transit_entity) transitSource = TRANSIT_SOURCE;
+    if (entity && (TRANSIT_AREA_RE.test(entity) || (this._transitAreaIds && this._transitAreaIds.has(entity)))) {
+      transitSource = transitSource || TRANSIT_SOURCE;
       entity = '';
     }
-    const transitOnly = !!transitEntity && !entity && !config.ais_source;
     if (config.radius_km != null && !(Number(config.radius_km) > 0)) {
       throw new Error('flightradar-radar-card: "radius_km" must be a positive number');
     }
@@ -1017,13 +1159,13 @@ class FlightradarRadarCard extends HTMLElement {
     if (config.stationary_ships != null && !STATIONARY_MODES.includes(config.stationary_ships)) {
       throw new Error(`flightradar-radar-card: "stationary_ships" must be one of ${STATIONARY_MODES.join(', ')}`);
     }
-    this._radiusExplicit = config.radius_km != null;
     this._config = {
       ...config,
       entity,
-      transit_entity: transitEntity,
-      radius_km: config.radius_km != null ? Number(config.radius_km)
-        : (transitOnly && this._transitArea && this._transitArea.radius) || DEFAULT_RADIUS_KM,
+      transit_source: transitSource,
+      transit_trails: config.transit_trails === true,
+      show_filters: config.show_filters !== false,
+      radius_km: config.radius_km != null ? Number(config.radius_km) : DEFAULT_RADIUS_KM,
       contacts_position: config.contacts_position || 'right',
       map_brightness: config.map_brightness != null ? Number(config.map_brightness) : DEFAULT_MAP_BRIGHTNESS,
       sweep_period: Number(config.sweep_period) > 0 ? Number(config.sweep_period) : DEFAULT_SWEEP_PERIOD_S,
@@ -1042,7 +1184,7 @@ class FlightradarRadarCard extends HTMLElement {
       linger_time: Number(config.linger_time) >= 0 ? Number(config.linger_time) : 45,
       sound_alerts: config.sound_alerts || 'none',
       stale_after: Number(config.stale_after) >= 0 ? Number(config.stale_after) : 120,
-      speed_unit: config.speed_unit || (transitOnly ? 'kmh' : 'kts'),
+      speed_unit: config.speed_unit || 'kts',
       altitude_unit: config.altitude_unit || 'ft',
       tile_url: config.tile_url || DEFAULT_TILE_URL,
       tile_attribution: config.tile_attribution != null ? config.tile_attribution
@@ -1061,6 +1203,7 @@ class FlightradarRadarCard extends HTMLElement {
       show_moon: config.show_moon === true,
     };
     this._sweepMs = this._config.sweep_period * 1000;
+    this._loadHidden();
     this._applyConfigStyles();
     // Config edits can change center/radius: rebuild the map on next opportunity.
     if (this._map) {
@@ -1127,14 +1270,18 @@ class FlightradarRadarCard extends HTMLElement {
       // ships have no altitude: that column shows their course instead, and
       // friendly blips show where they are (home / away / zone)
       // (public transport shows its mode there)
+      // [on, id header, column header alone, short form when combined]
       const active = [
-        [!!cfg.entity, 'Flight', 'Alt'],
-        [!!cfg.ais_source, 'Vessel', 'Crs'],
-        [!!cfg.transit_entity, 'Line', 'Type'],
-        [cfg.friendly_entities.length > 0, 'Name', 'Where'],
+        [!!cfg.entity, 'Flight', 'Alt', 'Alt'],
+        [!!cfg.ais_source, 'Vessel', 'Crs', 'Crs'],
+        [!!cfg.transit_source, 'Line', 'Type', 'Typ'],
+        [cfg.friendly_entities.length > 0, 'Name', 'Where', ''],
       ].filter(([on]) => on);
       headId.textContent = active.length > 1 ? 'Contact' : (active[0] ? active[0][1] : 'Flight');
-      headAlt.textContent = active.length ? active.slice(0, 2).map((k) => k[2]).join('/') : 'Alt';
+      // the column is narrow: two short forms at most, friends' "where" left
+      // out once anything else shares it
+      const shorts = active.map((k) => k[3]).filter(Boolean).slice(0, 2);
+      headAlt.textContent = active.length === 1 ? active[0][2] : (shorts.join('/') || 'Where');
     }
     // bezel content depends on radius (ring labels) — rebuild it when config changes
     if (this.shadowRoot && this.shadowRoot.getElementById('bezel')) {
@@ -1142,6 +1289,8 @@ class FlightradarRadarCard extends HTMLElement {
     }
     this._updateSoundToggle();
     this._updateTransitReadout();
+    this._renderFilters();
+    this._layoutPanel();
   }
 
   // ---- Sound alerts (Web Audio synthesized pings, no audio files) ----
@@ -1228,6 +1377,7 @@ class FlightradarRadarCard extends HTMLElement {
     const cfg = this._config;
     if (!cfg || !cfg.fit_height) {
       this.style.removeProperty('--radar-fit');
+      this._layoutPanel();
       return;
     }
     // the diagnostics panel sits above the scope: leave room for it
@@ -1235,6 +1385,21 @@ class FlightradarRadarCard extends HTMLElement {
     const dbgH = dbg && !dbg.hidden ? dbg.offsetHeight + 8 : 0;
     const h = window.innerHeight - cfg.height_offset - dbgH;
     if (h > 100) this.style.setProperty('--radar-fit', `${h}px`);
+    this._layoutPanel();
+  }
+
+  // Beside the scope, the contacts panel may be as tall as the scope column
+  // (then its list scrolls); below it, the list keeps its own cap.
+  _layoutPanel() {
+    const root = this.shadowRoot;
+    const cfg = this._config;
+    const panel = root && root.querySelector('.panel');
+    const col = root && root.querySelector('.radar-col');
+    if (!panel || !col || !cfg) return;
+    const beside = (cfg.contacts_position === 'right' || cfg.contacts_position === 'left')
+      && col.offsetHeight > 0 && Math.abs(panel.offsetTop - col.offsetTop) < 4;
+    panel.classList.toggle('beside', beside);
+    if (beside) this.style.setProperty('--panel-max', `${col.offsetHeight}px`);
   }
 
   set hass(hass) {
@@ -1242,85 +1407,43 @@ class FlightradarRadarCard extends HTMLElement {
     if (!this._config) return;
 
     const cfg = this._config;
-    // entity renamed away from *_vehicles_in_area: recognise the area sensor
-    // by its attributes and treat it as the transit source
-    if (cfg.entity && !cfg.transit_entity && isTransitAreaState(hass.states[cfg.entity])) {
+    // older config with a renamed Trafiklab area sensor as entity: recognise
+    // it by its attributes and read public transport instead
+    if (cfg.entity && isTransitAreaState(hass.states[cfg.entity])) {
       (this._transitAreaIds || (this._transitAreaIds = new Set())).add(cfg.entity);
       this.setConfig(this._rawConfig);
       this.hass = hass; // once more, now as the transit source
       return;
     }
-    if (cfg.transit_entity) this._syncTransitArea(hass);
     this._tryInitMap();
     if (this._config.entity) this._ingestFlights(hass);
     this._ingestOverlays(hass);
   }
 
-  // Trafiklab area sensor: operator, centre zone and radius. A transit-only
-  // card follows the sensor's centre and radius unless its config sets them.
-  // The sensor loses its attributes while unavailable: the last ones stay.
-  _syncTransitArea(hass) {
-    const cfg = this._config;
-    const st = hass.states[cfg.transit_entity];
-    const a = (st && st.attributes) || {};
-    const area = this._transitArea || (this._transitArea = {});
-    if (field(a.operator)) area.operator = String(a.operator);
-    const r = num(a.radius_km);
-    if (r > 0) area.radius = r;
-    const zone = a.center ? hass.states[a.center] : null;
-    const zl = zone && zone.attributes ? num(zone.attributes.latitude) : null;
-    const zo = zone && zone.attributes ? num(zone.attributes.longitude) : null;
-    if (zl != null && zo != null) area.center = { lat: zl, lon: zo, zone: a.center };
-    if (st !== this._lastTransitArea) {
-      this._lastTransitArea = st;
-      this._updateTransitReadout();
-    }
-    if (cfg.entity) return; // FR24 sets the scope's area
-    let changed = false;
-    if (!this._radiusExplicit && area.radius && cfg.radius_km !== area.radius) {
-      cfg.radius_km = area.radius;
-      changed = true;
-    }
-    const c = this._resolveCenter();
-    if (this._map && c && this._center && (c.lat !== this._center.lat || c.lon !== this._center.lon)) {
-      changed = true;
-    }
-    if (changed) {
-      if (this._map) this._destroyMap();
-      this._applyConfigStyles(); // ring labels follow the radius
-    }
-  }
-
-  // readout: vehicles on the scope, or OFFLINE / ERROR from the area sensor
+  // readout: vehicles on the scope, or OFFLINE / ERROR from the Trafiklab
+  // area sensors (found by themselves, like the vehicles)
   _updateTransitReadout() {
     const root = this.shadowRoot;
     const wrap = root && root.getElementById('transitWrap');
     const out = root && root.getElementById('transitReadout');
     if (!wrap || !out) return;
     const cfg = this._config;
-    wrap.hidden = !(cfg && cfg.transit_entity);
+    wrap.hidden = !(cfg && cfg.transit_source);
     if (wrap.hidden) return;
-    const st = this._lastTransitArea;
     let n = 0;
     for (const ac of this._aircraft.values()) if (ac.kind === 'transit' && !ac.lostAt) n++;
-    let text = String(n);
-    let bad = false;
-    if (!st) {
-      text = 'NO SENSOR'; bad = true;
-    } else if (st.state === 'unavailable' || st.state === 'unknown') {
-      text = 'OFFLINE'; bad = true;
-    } else if (st.attributes && st.attributes.last_error) {
-      text = `${n} · ERROR`; bad = true;
-    }
-    out.textContent = text;
-    out.classList.toggle('stale', bad);
-    wrap.title = bad && st && st.attributes && st.attributes.last_error ? String(st.attributes.last_error) : '';
+    const areas = cfg.transit_source === TRANSIT_SOURCE ? (this._transitAreas || []) : [];
+    const down = areas.length > 0 && areas.every((st) => st.state === 'unavailable' || st.state === 'unknown');
+    const err = areas.find((st) => st.attributes && st.attributes.last_error);
+    out.textContent = down ? 'OFFLINE' : err ? `${n} · ERROR` : String(n);
+    out.classList.toggle('stale', down || !!err);
+    wrap.title = err ? String(err.attributes.last_error) : down ? 'The Trafiklab area sensor is unavailable' : '';
   }
 
   // everything besides FR24: ships, lightning, transit, friendly blips, weather/sun
   _ingestOverlays(hass) {
     const cfg = this._config;
-    if (cfg.ais_source || cfg.lightning_source || cfg.transit_entity) this._ingestGeo(hass);
+    if (cfg.ais_source || cfg.lightning_source || cfg.transit_source) this._ingestGeo(hass);
     if (cfg.friendly_entities.length) this._ingestFriends(hass);
     if (cfg.weather_entity || cfg.show_sun) this._updateEnv(hass);
   }
@@ -1359,23 +1482,32 @@ class FlightradarRadarCard extends HTMLElement {
     if (!this._map) return; // _tryInitMap calls back here once the map exists
     const shipSrc = this._config.ais_source;
     const strikeSrc = this._config.lightning_source;
-    const transitOn = !!this._config.transit_entity;
-    // one vehicle entity can serve several areas: keep this sensor's operator
-    const operator = transitOn && this._transitArea ? this._transitArea.operator : null;
+    const transitSrc = this._config.transit_source;
+    // the Trafiklab area sensors only tell the readout whether the feed works
+    const watchAreas = transitSrc === TRANSIT_SOURCE;
     const states = hass.states;
     const ships = [];
     const strikes = [];
     const vehicles = [];
+    const areas = [];
     for (const id in states) {
-      if (!id.startsWith('geo_location.')) continue;
+      if (!id.startsWith('geo_location.')) {
+        if (watchAreas && id.startsWith('sensor.')
+          && (TRANSIT_AREA_RE.test(id) || isTransitAreaState(states[id]))) areas.push(states[id]);
+        continue;
+      }
       const s = states[id];
       const src = s.attributes && s.attributes.source;
       if (!src) continue;
       if (src === shipSrc) ships.push(s);
       else if (src === strikeSrc) strikes.push(s);
-      else if (transitOn && src === TRANSIT_SOURCE && (!operator || s.attributes.operator === operator)) vehicles.push(s);
+      else if (src === transitSrc) vehicles.push(s);
     }
-    if (transitOn && !sameRefs(this._lastVehicleStates, vehicles)) {
+    if (watchAreas && !sameRefs(this._transitAreas, areas)) {
+      this._transitAreas = areas;
+      this._updateTransitReadout();
+    }
+    if (transitSrc && !sameRefs(this._lastVehicleStates, vehicles)) {
       this._lastVehicleStates = vehicles;
       this._reconcileTransit(vehicles.map(parseVehicle).filter(Boolean));
     }
@@ -1649,6 +1781,7 @@ class FlightradarRadarCard extends HTMLElement {
         </div>
         <div class="panel">
           <h2>Contacts <small id="contactCount">0 tracked</small></h2>
+          <div class="filters" id="filters" hidden></div>
           <div class="contact-head">
             <span id="headId">Flight</span><span id="headAlt">Alt</span><span>Spd</span><span>Rng</span>
           </div>
@@ -1752,9 +1885,6 @@ class FlightradarRadarCard extends HTMLElement {
     if (cfg.latitude != null && cfg.longitude != null) {
       return { lat: Number(cfg.latitude), lon: Number(cfg.longitude), src: 'card config' };
     }
-    // a transit-only card is centred on its area's zone
-    const tc = cfg.transit_entity && !cfg.entity && this._transitArea && this._transitArea.center;
-    if (tc) return { lat: tc.lat, lon: tc.lon, src: `Trafiklab area (${tc.zone})` };
     const haCfg = this._hass?.config;
     if (haCfg && haCfg.latitude != null && haCfg.longitude != null) {
       return { lat: haCfg.latitude, lon: haCfg.longitude, src: 'HA home location' };
@@ -1880,6 +2010,7 @@ class FlightradarRadarCard extends HTMLElement {
 
   _refreshTrailDots(ac) {
     if (ac.dots) ac.dots.forEach((d) => d.remove());
+    if (this._isHidden(ac)) { ac.dots = []; return; }
     const n = ac.trail.length;
     // skip the last point — that's the aircraft's current position
     ac.dots = ac.trail.slice(0, -1).map(([la, lo], i) =>
@@ -1957,7 +2088,7 @@ class FlightradarRadarCard extends HTMLElement {
       if (!ac) {
         ac = this._createContact(id, 'air', lat, lon);
         // no ping for the initial batch when the card loads
-        if (this._initialSyncDone) this._playPing('contact');
+        if (this._initialSyncDone && !this._hidden.has('air')) this._playPing('contact');
       }
 
       const prevAlt = ac.alt;
@@ -2012,7 +2143,7 @@ class FlightradarRadarCard extends HTMLElement {
       if (!ac) {
         ac = this._createContact(s.id, 'sea', s.lat, s.lon);
         // a harbour full of moored boats should not ping on every load
-        if (this._initialShipSyncDone && !stationary) this._playPing('contact');
+        if (this._initialShipSyncDone && !stationary && !this._hidden.has('sea')) this._playPing('contact');
       }
       ac.callsign = s.name;
       ac.mmsi = s.mmsi;
@@ -2080,7 +2211,9 @@ class FlightradarRadarCard extends HTMLElement {
       // unknown bearing: no direction, no drift
       ac.fixed = v.bearing == null;
       ac.drCapS = cap;
-      this._placeContact(ac, v.lat, v.lon, true);
+      this._seenModes.add(v.mode === 'unknown' ? 'other' : v.mode);
+      // no trails unless asked for: a busy street would turn into scribbles
+      this._placeContact(ac, v.lat, v.lon, cfg.transit_trails);
     }
     this._expireMissing('transit', seen);
     this._renderContacts();
@@ -2130,7 +2263,7 @@ class FlightradarRadarCard extends HTMLElement {
         this._strikes.delete(id);
       }
     }
-    if (nearNew) this._playPing('thunder');
+    if (nearNew && !this._hidden.has('lightning')) this._playPing('thunder');
     this._initialStrikeSyncDone = true;
     this._updateStrikes();
   }
@@ -2156,7 +2289,10 @@ class FlightradarRadarCard extends HTMLElement {
       count++;
       nearest = Math.min(nearest, st.dist);
       const el = st.marker.getElement();
-      if (el) el.style.opacity = String(0.2 + 0.8 * (1 - age / maxAgeMs));
+      if (el) {
+        el.style.opacity = String(0.2 + 0.8 * (1 - age / maxAgeMs));
+        el.style.display = this._hidden.has('lightning') ? 'none' : '';
+      }
     }
     if (wrap) {
       wrap.hidden = count === 0;
@@ -2343,7 +2479,7 @@ class FlightradarRadarCard extends HTMLElement {
       line('FLIGHTS', 'off (no entity)');
     }
     // every geo_location source present, so the right ais_source /
-    // lightning_source value is easy to find
+    // transit_source / lightning_source value is easy to find
     const sources = {};
     for (const id in states) {
       if (!id.startsWith('geo_location.')) continue;
@@ -2368,23 +2504,20 @@ class FlightradarRadarCard extends HTMLElement {
     } else {
       line('LIGHTNING', 'off (no lightning_source)');
     }
-    if (cfg.transit_entity) {
-      const st = states[cfg.transit_entity];
-      const area = this._transitArea || {};
-      let n = 0;
-      for (const id in states) {
-        const a = id.startsWith('geo_location.') && states[id].attributes;
-        if (a && a.source === TRANSIT_SOURCE && (!area.operator || a.operator === area.operator)) n++;
-      }
-      const sensorText = !st ? 'not found'
-        : st.state === 'unavailable' ? 'unavailable (feed not readable)'
-        : `${esc(st.state)} in area${st.attributes.last_error ? ` · error: ${esc(st.attributes.last_error)}` : ''}`;
-      line('TRANSIT', `${esc(cfg.transit_entity)} → ${sensorText} · operator ${esc(area.operator || '?')}`
-        + ` · area ${area.radius ? `${area.radius} km` : '?'} around ${esc(area.center ? area.center.zone : '?')}`
-        + ` · ${n} vehicles (${TRANSIT_SOURCE}) · ${kinds.transit} on scope`
-        + (this._transitIntervalS ? ` · updates every ~${Math.round(this._transitIntervalS)}s` : ''));
+    if (cfg.transit_source) {
+      const n = sources[cfg.transit_source] || 0;
+      const areas = cfg.transit_source === TRANSIT_SOURCE ? (this._transitAreas || []) : [];
+      const areaText = cfg.transit_source !== TRANSIT_SOURCE ? ''
+        : !areas.length ? ' · no Trafiklab area sensor found'
+        : ` · areas ${areas.map((st) => `${esc(st.entity_id)} ${st.state === 'unavailable' ? 'unavailable'
+          : `${esc(st.state)} vehicles${st.attributes.radius_km ? ` in ${st.attributes.radius_km} km` : ''}`}`
+          + (st.attributes.last_error ? ` (error: ${esc(st.attributes.last_error)})` : '')).join(', ')}`;
+      line('TRANSIT', `source ${esc(cfg.transit_source)} → ${n} entities · ${kinds.transit} on scope`
+        + ` · trails ${cfg.transit_trails ? 'on' : 'off'}`
+        + (this._transitIntervalS ? ` · updates every ~${Math.round(this._transitIntervalS)}s` : '')
+        + areaText + (n ? '' : ' — no geo_location with this source'));
     } else {
-      line('TRANSIT', 'off (no transit_entity)');
+      line('TRANSIT', 'off (no transit_source)');
     }
     line('GEO SOURCES', srcText);
     if (cfg.friendly_entities.length) {
@@ -2478,7 +2611,9 @@ class FlightradarRadarCard extends HTMLElement {
         || Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y)
     );
     listEl.textContent = '';
+    this._renderFilters();
     for (const ac of sorted) {
+      if (this._isHidden(ac)) continue;
       const dist = Math.hypot(ac.x, ac.y);
       const li = document.createElement('li');
       const btn = document.createElement('button');
@@ -2547,7 +2682,7 @@ class FlightradarRadarCard extends HTMLElement {
       listEl.appendChild(li);
     }
     const cfg = this._config;
-    const kinds = [['air', !!cfg.entity], ['sea', !!cfg.ais_source], ['transit', !!cfg.transit_entity],
+    const kinds = [['air', !!cfg.entity], ['sea', !!cfg.ais_source], ['transit', !!cfg.transit_source],
       ['own', cfg.friendly_entities.length > 0]]
       .filter(([, on]) => on).map(([k]) => k);
     if (kinds.length > 1) {
@@ -2604,6 +2739,13 @@ class FlightradarRadarCard extends HTMLElement {
         expired.push(ac);
         continue;
       }
+      // switched off with a panel toggle: keep it hidden, trail too
+      if (this._hidden.size && this._isHidden(ac)) {
+        const hel = ac.marker.getElement();
+        if (hel && hel.style.display !== 'none') hel.style.display = 'none';
+        this._styleTrail(ac, 0);
+        continue;
+      }
       // dead reckoning: glide the blip along its track between integration updates
       if (smooth && ac.baseTime != null) {
         // stop extrapolating stale data (public transport: after about one
@@ -2638,6 +2780,7 @@ class FlightradarRadarCard extends HTMLElement {
         * (ac.stationary && cfg.stationary_ships === 'dim' ? 0.5 : 1);
       const el = ac.marker.getElement();
       if (el) {
+        if (el.style.display === 'none') el.style.display = '';
         const color = ac.emergency ? this._colors.emergency
           : isSelected ? this._colors.selected
           : ac.kind === 'friend' ? this._colors.friend
