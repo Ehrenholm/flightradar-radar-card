@@ -1,5 +1,5 @@
 /**
- * flightradar-radar-card v1.6.0
+ * flightradar-radar-card v1.7.0
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map,
@@ -26,6 +26,11 @@
  *                            # height (lower it to ~40 in kiosk mode)
  *   show_details: true       # optional, extra rows per contact (airline, model, reg, route)
  *   theme: green             # optional: green | amber | blue
+ *   type_colors: false       # optional, each kind of traffic (ships, bus, tram, metro,
+ *                            # train, ferry) in a slightly different colour
+ *   colors:                  # optional, exact colours per type (any CSS colour):
+ *     bus: '#ffd050'         # air, sea, bus, tram, metro, train, ferry, other,
+ *                            # own (friends), lightning
  *   smooth_motion: true      # optional, dead-reckon blips between integration updates
  *   trail_style: line        # optional: line | dots (phosphor-style afterglow dots)
  *   show_ring_labels: true   # optional, km labels on the range rings
@@ -97,7 +102,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.6.0';
+const CARD_VERSION = '1.7.0';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -127,6 +132,31 @@ const THEMES = {
   amber: { accentRgb: '255,181,69', selectedRgb: '77,255,158', text: '#f5e6c8', muted: '#8f7c5c', soft: '#e9cb7f', mapHue: '350deg', friendRgb: '110,200,255', strikeRgb: '255,250,215' },
   blue: { accentRgb: '77,181,255', selectedRgb: '255,181,69', text: '#c8ddf5', muted: '#5c7a8f', soft: '#7fc0e9', mapHue: '185deg', friendRgb: '150,255,205', strikeRgb: '255,240,150' },
 };
+
+// type_colors: each kind of traffic in its own hue, mixed 30 % toward the
+// theme's accent so they stay "slightly" different and fit every theme.
+// Aircraft keep the accent; friends and lightning have their own theme
+// colours already. The colors option sets any of them exactly.
+const TYPE_PALETTE = {
+  sea: [80, 200, 255],
+  bus: [255, 210, 80],
+  tram: [255, 150, 70],
+  metro: [190, 130, 255],
+  train: [255, 120, 170],
+  ferry: [0, 165, 205],
+  other: [190, 200, 200],
+};
+const COLOR_KEYS = ['air', 'sea', 'bus', 'tram', 'metro', 'train', 'ferry', 'other', 'own', 'lightning'];
+
+// a colors entry: any CSS colour string, or [r, g, b] as HA's colour picker gives
+function cssColor(v) {
+  if (Array.isArray(v) && v.length >= 3 && v.every((n) => Number.isFinite(Number(n)))) {
+    return `rgb(${v.slice(0, 3).map((n) => Math.round(Number(n))).join(',')})`;
+  }
+  if (typeof v !== 'string' || !v.trim()) return '';
+  const c = v.trim();
+  return typeof CSS !== 'undefined' && CSS.supports && !CSS.supports('color', c) ? '' : c;
+}
 
 // The FR24 integration reports missing values as the literal string 'N/A',
 // and privacy-blocked identities as 'BLOCKED' (case varies: 'Blocked' has
@@ -294,6 +324,12 @@ function parseVehicle(stateObj) {
     reportedAt: Date.parse(a.timestamp || '') || null,
   };
 }
+
+// weather entities report wind in the user's unit system; the rim shows m/s
+const WIND_TO_MS = {
+  'm/s': 1, 'km/h': 1 / 3.6, kmh: 1 / 3.6, mph: 0.44704, kn: 0.514444, kt: 0.514444, kts: 0.514444,
+  'ft/s': 0.3048, 'mm/s': 0.001, 'in/s': 0.0254,
+};
 
 const COMPASS_16 = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
 
@@ -636,8 +672,8 @@ const CARD_CSS = `
   }
   .strike-icon{ pointer-events:none; }
   .strike{
-    width:12px; height:12px; color:rgb(var(--strike-rgb));
-    filter: drop-shadow(0 0 3px rgb(var(--strike-rgb)));
+    width:12px; height:12px; color:var(--strike-color, rgb(var(--strike-rgb)));
+    filter: drop-shadow(0 0 3px var(--strike-color, rgb(var(--strike-rgb))));
   }
   .strike svg{ display:block; width:12px; height:12px; fill:currentColor; }
   @media (prefers-reduced-motion: no-preference){
@@ -658,11 +694,24 @@ const CARD_CSS = `
   .rim-item.wind svg{ fill:currentColor; stroke:currentColor; }
   .rim-item.sun{ color:#ffd23f; filter:drop-shadow(0 0 3px rgba(255,210,63,.7)); }
   .rim-item.sun svg{ fill:currentColor; stroke:currentColor; stroke-width:1.3; stroke-linecap:round; }
-  .rim-item.sun.below{ color:#8a8468; filter:none; opacity:.55; }
+  /* civil twilight (0 to -6°): a low orange sun; below that a grey outline */
+  .rim-item.sun.twilight{ color:#ff9a3c; filter:drop-shadow(0 0 2px rgba(255,154,60,.55)); }
+  .rim-item.sun.below{ color:#a3abb3; filter:none; opacity:.6; }
+  .rim-item.sun.below circle{ fill:none; }
   .rim-item.moon{ filter:drop-shadow(0 0 3px rgba(223,230,240,.6)); }
   .rim-item.moon .moon-dark{ fill:rgba(190,200,215,.12); stroke:rgba(223,230,240,.55); stroke-width:.6; }
   .rim-item.moon .moon-lit{ fill:#dfe6f0; }
   .rim-item.moon.below{ filter:none; opacity:.45; }
+  /* the card's own tooltip for the rim icons: shows at once on hover and on
+     tap (touch screens and the companion app have no hover tooltips) */
+  .rim-item{ cursor:help; }
+  .rim-tip{
+    position:absolute; z-index:5; pointer-events:none;
+    padding:3px 7px; border-radius:4px; white-space:nowrap;
+    font-size:10px; letter-spacing:.03em; color:var(--text);
+    background:rgba(0,0,0,.85); border:1px solid rgba(var(--accent-rgb),.45);
+  }
+  .rim-tip[hidden]{ display:none; }
   .rim-label{
     position:absolute; left:50%; top:50%; white-space:nowrap;
     font-size:9px; letter-spacing:.04em; color:#e2efff;
@@ -845,6 +894,7 @@ const EDITOR_SCHEMA = [
   ]),
   edGroup('g_look', [
     { name: 'theme', selector: edSelect(Object.keys(THEMES)) },
+    { name: 'type_colors', selector: { boolean: {} } },
     { name: 'map_brightness', selector: { number: { min: 0.1, max: 1.5, step: 0.05, mode: 'slider' } } },
     { name: 'sweep_period', selector: { number: { min: 1, max: 20, step: 0.5, mode: 'slider' } } },
     { name: 'show_ring_labels', selector: { boolean: {} } },
@@ -871,6 +921,7 @@ const EDITOR_LABELS = {
   transit_source: 'Public transport: source (trafiklab_vehicles, empty = off)',
   transit_trails: 'Trails behind public-transport vehicles',
   show_filters: 'Toggle buttons per traffic type in the panel',
+  type_colors: 'A slightly different colour per traffic type',
   tile_url: 'Tile URL template (empty = Esri dark gray)',
   tile_attribution: 'Tile credit shown below the scope',
   tile_subdomains: 'Tile subdomains (for {s} in the URL)',
@@ -941,6 +992,7 @@ const EDITOR_DEFAULTS = {
   show_version: true,
   show_filters: true,
   transit_trails: false,
+  type_colors: false,
 };
 
 class FlightradarRadarCardEditor extends HTMLElement {
@@ -1045,6 +1097,12 @@ class FlightradarRadarCard extends HTMLElement {
     return ac.kind === 'friend' ? 'own' : ac.kind;
   }
 
+  // the colour a contact is drawn in (before selection / emergency)
+  _typeColor(ac) {
+    if (ac.kind === 'friend') return this._colors.friend;
+    return (this._typeColors && this._typeColors[this._filterKey(ac)]) || this._colors.accent;
+  }
+
   _isHidden(ac) {
     return this._hidden.size > 0 && this._hidden.has(this._filterKey(ac));
   }
@@ -1062,7 +1120,8 @@ class FlightradarRadarCard extends HTMLElement {
     if (cfg.friendly_entities.length) chips.push(['own', 'OWN']);
     if (cfg.lightning_source) chips.push(['lightning', '⚡']);
     const show = cfg.show_filters && chips.length > 1;
-    const sig = show ? chips.map(([k]) => `${k}${this._hidden.has(k) ? '-' : '+'}`).join(' ') : '';
+    const sig = show ? chips.map(([k]) => `${k}${this._hidden.has(k) ? '-' : '+'}`).join(' ')
+      + JSON.stringify(this._typeColors || {}) : '';
     el.hidden = !show;
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
@@ -1072,6 +1131,9 @@ class FlightradarRadarCard extends HTMLElement {
       const b = document.createElement('button');
       const off = this._hidden.has(key);
       b.className = `filter-chip${off ? ' off' : ''}`;
+      const chipCol = key === 'own' ? (this._typeColors && this._typeColors.own)
+        : key === 'lightning' ? (this._typeColors && this._typeColors.lightning) : this._typeColors && this._typeColors[key];
+      if (chipCol && !off) { b.style.color = chipCol; b.style.borderColor = chipCol; }
       b.textContent = label;
       b.title = `${off ? 'Show' : 'Hide'} ${key === 'lightning' ? 'lightning' : label.toLowerCase()}`;
       b.setAttribute('aria-pressed', String(!off));
@@ -1201,6 +1263,8 @@ class FlightradarRadarCard extends HTMLElement {
       weather_entity: config.weather_entity ? String(config.weather_entity) : '',
       show_sun: config.show_sun === true,
       show_moon: config.show_moon === true,
+      type_colors: config.type_colors === true,
+      colors: config.colors && typeof config.colors === 'object' && !Array.isArray(config.colors) ? config.colors : {},
     };
     this._sweepMs = this._config.sweep_period * 1000;
     this._loadHidden();
@@ -1239,9 +1303,27 @@ class FlightradarRadarCard extends HTMLElement {
       emergency: '#ff5a5a',
       friend: `rgb(${th.friendRgb})`,
     };
+    // per-type colours (type_colors and/or colors), keyed like the toggles
+    this._typeColors = {};
+    if (cfg.type_colors) {
+      const acc = th.accentRgb.split(',').map(Number);
+      for (const [k, rgb] of Object.entries(TYPE_PALETTE)) {
+        this._typeColors[k] = `rgb(${rgb.map((v, i) => Math.round(v * 0.7 + acc[i] * 0.3)).join(',')})`;
+      }
+    }
+    for (const k of COLOR_KEYS) {
+      const c = cssColor(cfg.colors[k]);
+      if (c) this._typeColors[k] = c;
+    }
+    if (this._typeColors.own) this._colors.friend = this._typeColors.own;
     this.style.setProperty('--accent-rgb', th.accentRgb);
     this.style.setProperty('--friend-rgb', th.friendRgb);
     this.style.setProperty('--strike-rgb', th.strikeRgb);
+    if (this._typeColors.lightning) {
+      this.style.setProperty('--strike-color', this._typeColors.lightning);
+    } else {
+      this.style.removeProperty('--strike-color');
+    }
     this.style.setProperty('--selected-rgb', th.selectedRgb);
     this.style.setProperty('--text', th.text);
     this.style.setProperty('--muted', th.muted);
@@ -1544,6 +1626,7 @@ class FlightradarRadarCard extends HTMLElement {
 
     let bearing = null;
     let windLabel = '';
+    let windTitle = '';
     const wrap = root.getElementById('wxWrap');
     const out = root.getElementById('wxReadout');
     if (w && wrap && out) {
@@ -1554,7 +1637,12 @@ class FlightradarRadarCard extends HTMLElement {
       const parts = [];
       if (temp != null) parts.push(`${Math.round(temp)}${a.temperature_unit || '°'}`);
       if (ws != null) {
-        windLabel = `${ws < 10 ? Math.round(ws * 10) / 10 : Math.round(ws)}${a.wind_speed_unit ? ` ${a.wind_speed_unit}` : ''}`;
+        // the readout keeps the entity's own unit; the rim shows m/s
+        const given = `${ws < 10 ? Math.round(ws * 10) / 10 : Math.round(ws)}${a.wind_speed_unit ? ` ${a.wind_speed_unit}` : ''}`;
+        const f = WIND_TO_MS[String(a.wind_speed_unit || '').trim()];
+        const ms = f != null ? ws * f : null;
+        windLabel = ms == null ? given : `${ms < 10 ? (Math.round(ms * 10) / 10).toFixed(1) : Math.round(ms)} m/s`;
+        windTitle = ms == null || f === 1 ? windLabel : `${windLabel} (${given})`;
         parts.push(`${ws < 10 ? Math.round(ws * 10) / 10 : Math.round(ws)}${a.wind_speed_unit ? ` ${a.wind_speed_unit}` : ''}`
           + (bearing != null ? ` ${compassPoint(bearing)}` : ''));
       }
@@ -1567,14 +1655,20 @@ class FlightradarRadarCard extends HTMLElement {
     this._rimWind = bearing == null ? null : {
       deg: bearing,
       label: windLabel,
-      title: `Wind from ${compassPoint(bearing)} (${Math.round(bearing)}°)${windLabel ? `, ${windLabel}` : ''}`,
+      title: `Wind from ${compassPoint(bearing)} (${Math.round(bearing)}°)${windTitle ? `, ${windTitle}` : ''}`,
     };
     const az = sun ? num(sun.attributes.azimuth) : null;
     const elev = sun ? num(sun.attributes.elevation) : null;
+    // sun.sun's state says above_horizon / below_horizon even when a
+    // provider leaves out the elevation
+    const up = elev != null ? elev >= 0 : (sun ? sun.state !== 'below_horizon' : true);
     this._rimSun = az == null ? null : {
       deg: az,
-      below: (elev ?? 0) < 0,
-      title: `Sun ${compassPoint(az)} (${Math.round(az)}°), ${elev != null ? `${Math.round(elev)}° ${elev < 0 ? 'below' : 'above'} the horizon` : ''}`,
+      below: !up && !(elev != null && elev > -6),
+      twilight: !up && elev != null && elev > -6,
+      title: `Sun ${compassPoint(az)} (${Math.round(az)}°)`
+        + (elev != null ? `, ${Math.abs(Math.round(elev))}° ${up ? 'above' : 'below'} the horizon` : (up ? ', up' : ', down'))
+        + (!up && elev != null && elev > -6 ? ' (twilight)' : ''),
     };
     this._layoutRim();
   }
@@ -1592,8 +1686,11 @@ class FlightradarRadarCard extends HTMLElement {
       el.hidden = !item;
       if (!item) return;
       el.style.transform = `translate(-50%, -50%) rotate(${item.deg}deg) translateY(${-r}px)`;
-      el.title = item.title;
+      el.dataset.tip = item.title;
+      el.setAttribute('aria-label', item.title);
+      if (this._rimTipFor === el) this._showRimTip(el); // keep an open tip current
       el.classList.toggle('below', !!item.below);
+      el.classList.toggle('twilight', !!item.twilight);
       // the moon's lit side must not turn with its position on the ring
       const svg = el.querySelector('svg');
       if (item.upright && svg) svg.style.transform = `rotate(${-item.deg}deg)`;
@@ -1610,6 +1707,37 @@ class FlightradarRadarCard extends HTMLElement {
     place(root.getElementById('rimWind'), this._rimWind);
     place(root.getElementById('rimSun'), this._rimSun);
     place(root.getElementById('rimMoon'), this._rimMoon);
+  }
+
+  _showRimTip(item, hideAfterMs) {
+    const root = this.shadowRoot;
+    const tip = root.getElementById('rimTip');
+    const wrap = root.querySelector('.radar-wrap');
+    if (!tip || !wrap || !item.dataset.tip || item.hidden) return;
+    tip.textContent = item.dataset.tip;
+    tip.hidden = false;
+    this._rimTipFor = item;
+    const wr = wrap.getBoundingClientRect();
+    const ir = item.getBoundingClientRect();
+    const cx = ir.left + ir.width / 2 - wr.left;
+    const cy = ir.top + ir.height / 2 - wr.top;
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    // beside the icon, toward the middle of the scope, kept inside the card
+    tip.style.left = `${Math.max(0, Math.min(wr.width - tw, cx - tw / 2))}px`;
+    tip.style.top = `${cy < wr.height / 2 ? cy + 14 : cy - 14 - th}px`;
+    if (hideAfterMs) {
+      clearTimeout(this._rimTipTimer);
+      this._rimTipTimer = setTimeout(() => this._hideRimTip(), hideAfterMs);
+    }
+  }
+
+  _hideRimTip() {
+    const tip = this.shadowRoot && this.shadowRoot.getElementById('rimTip');
+    if (tip) tip.hidden = true;
+    clearTimeout(this._rimTipTimer);
+    this._rimTipTimer = null;
+    this._rimTipFor = null;
   }
 
   _rimEnabled() {
@@ -1775,6 +1903,7 @@ class FlightradarRadarCard extends HTMLElement {
               <div class="rim-item sun" id="rimSun" hidden>${SUN_SVG}</div>
               <div class="rim-item moon" id="rimMoon" hidden></div>
             </div>
+            <div class="rim-tip" id="rimTip" hidden></div>
             <div class="corner-note" id="attrNote" hidden></div>
             <div class="corner-note" id="versionNote" hidden></div>
           </div>
@@ -1793,6 +1922,17 @@ class FlightradarRadarCard extends HTMLElement {
     root.appendChild(card);
 
     const soundBtn = root.getElementById('soundToggle');
+    for (const id of ['rimWind', 'rimSun', 'rimMoon']) {
+      const it = root.getElementById(id);
+      it.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') this._showRimTip(it); });
+      it.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') this._hideRimTip(); });
+      it.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (this._rimTipFor === it && this._rimTipTimer) this._hideRimTip();
+        else this._showRimTip(it, 5000);
+      });
+    }
+
     soundBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       this._setSoundArmed(!this._soundArmed);
@@ -2015,7 +2155,7 @@ class FlightradarRadarCard extends HTMLElement {
     // skip the last point — that's the aircraft's current position
     ac.dots = ac.trail.slice(0, -1).map(([la, lo], i) =>
       LEAF.circleMarker([la, lo], {
-        radius: 1.6, stroke: false, fillColor: ac.kind === 'friend' ? this._colors.friend : this._colors.accent,
+        radius: 1.6, stroke: false, fillColor: this._typeColor(ac),
         fillOpacity: 0.06 + 0.3 * ((i + 1) / n),
         interactive: false,
       }).addTo(this._map));
@@ -2032,7 +2172,7 @@ class FlightradarRadarCard extends HTMLElement {
     while (ac.segs.length > n) ac.segs.pop().remove();
     while (ac.segs.length < n) {
       ac.segs.push(LEAF.polyline([pts[0], pts[0]], {
-        color: ac.kind === 'friend' ? this._colors.friend : this._colors.accent,
+        color: this._typeColor(ac),
         weight: 1.4, opacity: 0, interactive: false,
       }).addTo(this._map));
     }
@@ -2633,9 +2773,12 @@ class FlightradarRadarCard extends HTMLElement {
           ? '—' : this._fmtSpd(ac.speedKts)],
         ['', `${dist.toFixed(0)}km`],
       ];
+      const typeCol = Object.keys(this._typeColors || {}).length && ac.id !== this._selectedId && !ac.emergency
+        ? this._typeColor(ac) : '';
       for (const [cls, text] of cells) {
         const span = document.createElement('span');
         if (cls) span.className = cls;
+        if (cls === 'cs' && typeCol) span.style.color = typeCol;
         span.textContent = text;
         main.appendChild(span);
       }
@@ -2783,8 +2926,7 @@ class FlightradarRadarCard extends HTMLElement {
         if (el.style.display === 'none') el.style.display = '';
         const color = ac.emergency ? this._colors.emergency
           : isSelected ? this._colors.selected
-          : ac.kind === 'friend' ? this._colors.friend
-          : this._colors.accent;
+          : this._typeColor(ac);
         el.style.setProperty('--blip-color', color);
         el.classList.toggle('selected', isSelected);
         // moored boats next to home would otherwise pulse forever

@@ -57,7 +57,8 @@ wind, sun and moon on the bezel ring.
 - Emergency squawks (7700/7600/7500) paint red, pulse, and sort first
 - Lost contacts coast on dead reckoning (dimmed) for `linger_time` before
   removal, so momentary signal dropouts don't blink blips away
-- Themes: `green`, `amber`, `blue`
+- Themes: `green`, `amber`, `blue`; optionally each kind of traffic in a
+  slightly different colour (`type_colors`), or exact colours per type (`colors`)
 - Optional sound alerts — synthesized sonar pings (no audio files) for new
   contacts, proximity, and emergencies, with a tap-to-arm speaker toggle on
   the scope
@@ -250,12 +251,14 @@ show_moon: true
   and the person's picture when selected. Trackers without coordinates
   (router-based) are skipped.
 - **Weather** — any `weather.*` entity (Met.no and SMHI are built in): wind
-  and temperature in the readout, and an arrow with the wind speed on the
-  bezel ring, where the wind comes from, pointing the way it blows.
-- **Sun** — `show_sun: true` puts a yellow sun on the bezel ring at the sun's
-  direction (from `sun.sun`), dimmed grey while it is below the horizon. The
-  bezel ring widens slightly when wind, sun or moon is shown; hover an icon
-  for details.
+  and temperature in the readout (in the entity's own units), and an arrow
+  with the wind speed in m/s on the bezel ring, where the wind comes from,
+  pointing the way it blows.
+- **Sun** — `show_sun: true` puts the sun on the bezel ring at its direction
+  (from `sun.sun`): yellow while it is up, orange in twilight (up to 6° below
+  the horizon), and a dim grey outline at night. The
+  bezel ring widens slightly when wind, sun or moon is shown; hover or tap
+  an icon for details (direction, height above the horizon, moon phase).
 - **Moon** — `show_moon: true` puts the moon on the bezel ring at its
   direction, drawn in its current phase (crescent, half, gibbous, full), dimmed
   while below the horizon. The card computes position and phase itself from
@@ -274,6 +277,8 @@ Any of these works without `entity`, for a scope without aircraft.
 | `contacts_position` | `right` | `right` \| `left` \| `bottom` \| `none` |
 | `show_filters` | `true` | Toggle buttons in the contacts panel to hide or show each kind of traffic (shown when there are two or more); remembered per browser |
 | `theme` | `green` | `green` \| `amber` \| `blue` |
+| `type_colors` | `false` | Each kind of traffic in a slightly different colour, blended with the theme: ships, bus, tram, metro, train, ferry (aircraft keep the theme colour; friends and lightning have their own). The colour also marks the name in the contacts list and its toggle button |
+| `colors` | — | Exact colours per type, YAML only, e.g. `colors: { bus: '#ffd050', air: white }`. Keys: `air`, `sea`, `bus`, `tram`, `metro`, `train`, `ferry`, `other`, `own` (friends), `lightning`. Any CSS colour or `[r, g, b]`; works with or without `type_colors` |
 | `map_brightness` | `0.55` | 0–1.5, higher = more visible basemap |
 | `sweep_period` | `4` | Seconds per sweep revolution (blip decay follows) |
 | `trail_length` | `7` | Past positions kept per aircraft (≈ scan interval × N of history) |
