@@ -8,6 +8,7 @@
     "build": "node build.mjs"
   },
   "devDependencies": {
+    "@fontsource-variable/jetbrains-mono": "6.0.1",
     "esbuild": "0.28.2",
     "leaflet": "1.9.4"
   }

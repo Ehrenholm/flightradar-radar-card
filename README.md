@@ -95,14 +95,10 @@ in under **Settings → Marketplace**.
 <!-- ha-marketplace:exclude-start -->
 [![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=Ehrenholm&repository=flightradar-radar-card&category=plugin)
 
-Click the button above, or add the card by hand. Until it is listed in the
-Marketplace catalog, add it as a custom repository:
+Click the button above, or:
 
-1. Settings → Marketplace → ⋮ (top right) → **Custom repositories**
-   (on Home Assistant older than 2026.11: HACS → ⋮ → **Custom repositories**)
-2. Repository: `https://github.com/Ehrenholm/flightradar-radar-card`,
-   type: **Dashboard** → Add
-3. Search for **Flightradar Radar Card** and install it
+1. Open Settings → Marketplace (on Home Assistant older than 2026.11: HACS)
+2. Search for **Flightradar Radar Card** and install it
 <!-- ha-marketplace:exclude-end -->
 
 The Marketplace registers the dashboard resource automatically — just reload
@@ -472,8 +468,8 @@ Issues and pull requests are welcome — especially additional helicopter type
 codes for the glyph detection, theme ideas, and FAQ additions.
 
 The readable source is in `src/`. `npm ci` and then `npm run build` bundle it
-with Leaflet into `dist/flightradar-radar-card.js`, the single file attached to
-each release.
+with Leaflet and the font into `dist/flightradar-radar-card.js`, the single file
+attached to each release.
 
 ## Credits
 
@@ -491,6 +487,7 @@ each release.
 - [Leaflet](https://leafletjs.com/) (BSD-2) — map rendering, bundled with the card
 - [Esri](https://www.esri.com/) dark-gray canvas basemap tiles (default; no API
   key) · [OpenStreetMap](https://www.openstreetmap.org/) contributors — map data
-- [JetBrains Mono](https://www.jetbrains.com/lp/mono/) — the scope typeface
+- [JetBrains Mono](https://www.jetbrains.com/lp/mono/) (OFL-1.1) — the scope
+  typeface, bundled with the card
 - [fratsloos/fr24_card](https://github.com/fratsloos/fr24_card) — a great
   table-style FR24 card that inspired parts of this README

@@ -1,5 +1,5 @@
 /**
- * flightradar-radar-card v1.7.1
+ * flightradar-radar-card v1.7.2
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map,
@@ -93,8 +93,19 @@
 // assigns window.L, this one does not.
 import * as LEAF from 'leaflet/dist/leaflet-src.esm.js';
 import LEAFLET_CSS from 'leaflet/dist/leaflet.css';
+// JetBrains Mono, bundled as data URLs so no font is fetched from a third party
+import FONT_LATIN from '@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2';
+import FONT_LATIN_EXT from '@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-ext-wght-normal.woff2';
 
-const FONT_CSS = 'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap';
+const FONT_STYLE_ID = 'flightradar-radar-card-font';
+const FONT_CSS = [
+  // unicode ranges as published with the font files
+  [FONT_LATIN, 'U+D, U+20-7E, U+A0-FF, U+131, U+152-153, U+2BC, U+2C6, U+2DA, U+2DC, U+300-304, U+308-309, U+323, U+1EA0-1EA1, U+1EA4-1EAD, U+1EB8-1EB9, U+1EBE-1EC7, U+1ECC-1ECD, U+1ED0-1ED9, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2032-2033, U+2039-203A, U+2044, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF'],
+  [FONT_LATIN_EXT, 'U+D, U+20, U+A0, U+100-130, U+134-151, U+154-17F, U+18F, U+192, U+1A0-1A1, U+1AF-1B0, U+1CD-1CE, U+1E6-1E7, U+1EA-1EB, U+1F4-1F5, U+1FC-1FF, U+218-21B, U+232-233, U+237, U+259, U+2B9-2BA, U+2BC, U+2C7, U+2C9, U+2DD, U+2F3, U+2F7, U+300-301, U+303-304, U+308-309, U+323, U+1E80-1E85, U+1E9E, U+1EF2-1EF9, U+2020, U+20AB, U+20AE, U+20BD, U+20BF, U+2113'],
+].map(([src, range]) => `@font-face{
+  font-family:'JetBrains Mono'; font-style:normal; font-weight:100 800; font-display:swap;
+  src:url(${src}) format('woff2'); unicode-range:${range};
+}`).join('\n');
 
 // Dark basemap. CARTO's keyless basemaps.cartocdn.com tiles are deprecated and
 // now come back stamped with an "API key required" watermark, so the default is
@@ -108,7 +119,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.7.1';
+const CARD_VERSION = '1.7.2';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -495,13 +506,13 @@ const TRANSIT_SVG = {
 };
 
 // @font-face rules don't reliably apply from inside a shadow root, so the font
-// stylesheet goes in the document head (once, shared across card instances).
+// rules go in the document head (once, shared across card instances).
 function ensureFontLoaded() {
-  if (document.head.querySelector(`link[href="${FONT_CSS}"]`)) return;
-  const link = document.createElement('link');
-  link.rel = 'stylesheet';
-  link.href = FONT_CSS;
-  document.head.appendChild(link);
+  if (document.getElementById(FONT_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = FONT_STYLE_ID;
+  style.textContent = FONT_CSS;
+  document.head.appendChild(style);
 }
 
 // The tile credit as text and links. Providers hand out credits as HTML, so the
@@ -583,7 +594,7 @@ const CARD_CSS = `
     width:min(var(--radar-max, 100%), 100%, var(--radar-fit, 9999px)); font-size:11px; letter-spacing:.08em;
     color:var(--soft); text-transform:uppercase;
   }
-  .readout span b{ color: var(--green); font-weight:600; }
+  .readout span b{ color: var(--green); font-weight:700; }
   .readout #dataAge.stale, .readout #transitReadout.stale{
     color: var(--emergency);
     animation: staleBlink 1.2s steps(2) infinite;
@@ -635,7 +646,7 @@ const CARD_CSS = `
     border:1px dashed rgba(var(--accent-rgb),.35); border-radius:6px; padding:6px 8px;
   }
   .debug[hidden]{ display:none; }
-  .debug b{ color:var(--green); font-weight:600; }
+  .debug b{ color:var(--green); font-weight:700; }
 
   .radar-tint{
     position:absolute; inset:0; border-radius:50%; pointer-events:none;
@@ -810,7 +821,7 @@ const CARD_CSS = `
   }
   .panel h2{
     font-size:11px; letter-spacing:.16em; text-transform:uppercase;
-    color:var(--green); margin:0 0 10px; font-weight:600;
+    color:var(--green); margin:0 0 10px; font-weight:700;
   }
   .panel h2 small{ color:var(--muted); text-transform:none; letter-spacing:0; display:block; margin-top:2px; font-size:10px;}
   .contact-list{ list-style:none; margin:0; padding:0; max-height:420px; overflow:auto; }
@@ -866,7 +877,7 @@ const CARD_CSS = `
     color: rgb(var(--selected-rgb));
     box-shadow: 0 0 0 1px rgba(var(--selected-rgb),.4) inset;
   }
-  .contact-row .cs{ font-weight:600; }
+  .contact-row .cs{ font-weight:700; }
   .contact-head{
     display:grid; grid-template-columns: 1fr 46px 44px 46px; gap:4px;
     padding:0 6px 6px; font-size:9px; letter-spacing:.08em; color:var(--muted); text-transform:uppercase;
