@@ -298,7 +298,7 @@ Any of these works without `entity`, for a scope without aircraft.
 | `speed_unit` | `kts` | `kts` \| `kmh` |
 | `altitude_unit` | `ft` | `ft` \| `m` |
 | `tile_url` | Esri dark-gray | Basemap tile template. Defaults to Esri's dark-gray canvas (no API key). Override to use another provider — e.g. a CARTO template carrying your own `?api_key=…` |
-| `tile_attribution` | `Tiles © Esri` | Credit for a custom `tile_url`, shown small below the scope (bottom left) |
+| `tile_attribution` | `Tiles © Esri` | Credit for a custom `tile_url`, shown small below the scope (bottom left). Text and `http(s)` links; other markup is dropped |
 | `tile_subdomains` | `abc` | Subdomains for a `tile_url` containing `{s}` |
 | `ais_source` | — | Show ships: the `source` of the AIS integration's `geo_location` entities, e.g. `live_track_ships`. See [Ships](#ships-ais-optional) |
 | `stationary_ships` | `dim` | `show` \| `dim` \| `hide` — anchored/moored ships |
@@ -471,6 +471,10 @@ If you enjoy the card, you can support development on
 Issues and pull requests are welcome — especially additional helicopter type
 codes for the glyph detection, theme ideas, and FAQ additions.
 
+The readable source is in `src/`. `npm ci` and then `npm run build` bundle it
+with Leaflet into `dist/flightradar-radar-card.js`, the single file attached to
+each release.
+
 ## Credits
 
 - [AlexandrErohin/home-assistant-flightradar24](https://github.com/AlexandrErohin/home-assistant-flightradar24)
@@ -484,7 +488,7 @@ codes for the glyph detection, theme ideas, and FAQ additions.
   (optional)
 - [SunCalc](https://github.com/mourner/suncalc) by Vladimir Agafonkin (BSD-2)
   — the moon position and phase formulas
-- [Leaflet](https://leafletjs.com/) — map rendering
+- [Leaflet](https://leafletjs.com/) (BSD-2) — map rendering, bundled with the card
 - [Esri](https://www.esri.com/) dark-gray canvas basemap tiles (default; no API
   key) · [OpenStreetMap](https://www.openstreetmap.org/) contributors — map data
 - [JetBrains Mono](https://www.jetbrains.com/lp/mono/) — the scope typeface

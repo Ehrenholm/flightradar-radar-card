@@ -1,0 +1,14 @@
+{
+  "name": "flightradar-radar-card",
+  "description": "Retro CRT radar scope card for Home Assistant",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "leaflet": "1.9.4"
+  }
+}

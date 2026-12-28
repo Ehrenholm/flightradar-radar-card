@@ -1,5 +1,5 @@
 /**
- * flightradar-radar-card v1.7.0
+ * flightradar-radar-card v1.7.1
  *
  * A round "radar scope" Lovelace card for the AlexandrErohin/home-assistant-flightradar24
  * integration. Renders the entity's `flights` attribute as sweep-lit blips on a dark map,
@@ -85,9 +85,15 @@
  * sensor as `entity`, both mean `transit_source: trafiklab_vehicles`.
  */
 
-const LEAFLET_VERSION = '1.9.4';
-const LEAFLET_ESM = `https://unpkg.com/leaflet@${LEAFLET_VERSION}/dist/leaflet-src.esm.js`;
-const LEAFLET_CSS = `https://unpkg.com/leaflet@${LEAFLET_VERSION}/dist/leaflet.css`;
+// Leaflet is bundled into the released file (see build.mjs) and kept in LEAF,
+// never in window.L. Home Assistant's own map cards use the global L (with the
+// markercluster plugin attached), so sharing it breaks whichever map loads
+// second: HA's map throws "markerClusterGroup is not a function" and this card
+// fails in Bounds. Import the ESM build by path: the package's default entry
+// assigns window.L, this one does not.
+import * as LEAF from 'leaflet/dist/leaflet-src.esm.js';
+import LEAFLET_CSS from 'leaflet/dist/leaflet.css';
+
 const FONT_CSS = 'https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap';
 
 // Dark basemap. CARTO's keyless basemaps.cartocdn.com tiles are deprecated and
@@ -102,7 +108,7 @@ const DEFAULT_TILE_URL =
 const DEFAULT_TILE_ATTRIBUTION = 'Tiles &copy; Esri';
 const DEFAULT_TILE_MAX_NATIVE_ZOOM = 16;
 
-const CARD_VERSION = '1.7.0';
+const CARD_VERSION = '1.7.1';
 
 const DEFAULT_SWEEP_PERIOD_S = 4;
 const DEFAULT_MAP_BRIGHTNESS = 0.55;
@@ -366,6 +372,34 @@ const SUN_SVG = '<svg viewBox="-8 -8 16 16"><circle r="3.3"/>'
 // named phases). Low-precision lunar theory as used by SunCalc (V. Agafonkin,
 // BSD-2), after Meeus: good to about a degree, plenty for an icon on the rim.
 
+/*!
+The moon position and phase code is derived from SunCalc
+https://github.com/mourner/suncalc
+
+Copyright (c) 2026, Volodymyr Agafonkin
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are
+permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice, this list of
+      conditions and the following disclaimer.
+
+   2. Redistributions in binary form must reproduce the above copyright notice, this list
+      of conditions and the following disclaimer in the documentation and/or other materials
+      provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
+TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+
 const ASTRO_RAD = Math.PI / 180;
 const ASTRO_E = ASTRO_RAD * 23.4397; // obliquity of the ecliptic
 
@@ -460,24 +494,6 @@ const TRANSIT_SVG = {
   other: '<path d="M7 1 L12 7 L7 13 L2 7 Z"/>',
 };
 
-// Leaflet is loaded as a private ES module and kept in LEAF, never in window.L.
-// Home Assistant's own map cards use the global L (with the markercluster plugin
-// attached), so sharing it breaks whichever map loads second: HA's map throws
-// "markerClusterGroup is not a function" and this card fails in Bounds. The ESM
-// build does not assign window.L, so the two never meet.
-let LEAF = null;
-let leafletPromise = null;
-function loadLeaflet() {
-  if (LEAF) return Promise.resolve(LEAF);
-  if (!leafletPromise) {
-    leafletPromise = import(LEAFLET_ESM).then((m) => { LEAF = m; return m; }).catch(() => {
-      leafletPromise = null;
-      throw new Error('flightradar-radar-card: failed to load Leaflet from CDN');
-    });
-  }
-  return leafletPromise;
-}
-
 // @font-face rules don't reliably apply from inside a shadow root, so the font
 // stylesheet goes in the document head (once, shared across card instances).
 function ensureFontLoaded() {
@@ -486,6 +502,43 @@ function ensureFontLoaded() {
   link.rel = 'stylesheet';
   link.href = FONT_CSS;
   document.head.appendChild(link);
+}
+
+// The tile credit as text and links. Providers hand out credits as HTML, so the
+// config value is parsed in an inert document (nothing in it runs or loads) and
+// only its text is kept, plus links to http(s) addresses, rebuilt here.
+function creditNodes(value) {
+  const out = document.createDocumentFragment();
+  const walk = (node, into) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        into.append(child.data);
+      } else if (child.nodeType === Node.ELEMENT_NODE && !['SCRIPT', 'STYLE'].includes(child.nodeName)) {
+        const href = child.nodeName === 'A' ? httpUrl(child.getAttribute('href')) : null;
+        if (href) {
+          const a = document.createElement('a');
+          a.href = href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = child.textContent;
+          into.append(a);
+        } else {
+          walk(child, into);
+        }
+      }
+    }
+  };
+  if (value) walk(new DOMParser().parseFromString(String(value), 'text/html').body, out);
+  return out;
+}
+
+function httpUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+  } catch (err) {
+    return null; // not an absolute address
+  }
 }
 
 const CARD_CSS = `
@@ -1043,7 +1096,6 @@ class FlightradarRadarCard extends HTMLElement {
     this._aircraft = new Map(); // icao24 -> { data, x, y, trail, lastSweep, marker, poly }
     this._selectedId = null;
     this._pendingFlights = null;
-    this._leafletCssReady = false;
     this._connected = false;
     this._rafId = null;
     this._clockTimer = null;
@@ -1284,9 +1336,7 @@ class FlightradarRadarCard extends HTMLElement {
     const attr = root && root.getElementById('attrNote');
     const ver = root && root.getElementById('versionNote');
     if (!attr || !ver || !cfg) return;
-    // tile_attribution may hold links; it comes from the dashboard config,
-    // the same trust Leaflet's attribution control gave it
-    attr.innerHTML = cfg.tile_attribution || '';
+    attr.replaceChildren(creditNodes(cfg.tile_attribution));
     attr.hidden = !cfg.tile_attribution;
     ver.textContent = `v${CARD_VERSION}`;
     ver.title = `Flightradar Radar Card v${CARD_VERSION}`;
@@ -1807,7 +1857,7 @@ class FlightradarRadarCard extends HTMLElement {
       };
       this.shadowRoot.addEventListener('pointerdown', this._onPointerDown);
     }
-    loadLeaflet().then(() => this._tryInitMap()).catch((err) => this._showWarning(err.message));
+    this._tryInitMap();
 
     if (!this._clockTimer) {
       this._clockTimer = setInterval(() => {
@@ -1867,10 +1917,8 @@ class FlightradarRadarCard extends HTMLElement {
     root.appendChild(style);
 
     // Leaflet's own stylesheet must live inside the shadow root to reach the map panes.
-    const leafletCss = document.createElement('link');
-    leafletCss.rel = 'stylesheet';
-    leafletCss.href = LEAFLET_CSS;
-    leafletCss.onload = () => { this._leafletCssReady = true; this._tryInitMap(); };
+    const leafletCss = document.createElement('style');
+    leafletCss.textContent = LEAFLET_CSS;
     root.appendChild(leafletCss);
 
     const card = document.createElement('ha-card');
@@ -2033,9 +2081,24 @@ class FlightradarRadarCard extends HTMLElement {
   }
 
   _tryInitMap() {
-    if (this._map || !this._connected || !LEAF || !this._leafletCssReady || !this._config) return;
+    if (this._map || !this._connected || !this._config) return;
     const center = this._resolveCenter();
     if (!center) return; // waiting for hass
+
+    if (!this._resizeObserver) {
+      this._resizeObserver = new ResizeObserver(() => {
+        this._updateFitHeight();
+        this._layoutRim();
+        if (!this._map) { this._tryInitMap(); return; }
+        this._map.invalidateSize();
+        if (this._homeBounds) this._map.fitBounds(this._homeBounds, { animate: false });
+      });
+      this._resizeObserver.observe(this.shadowRoot.getElementById('frame'));
+    }
+    // Leaflet cannot fit bounds into a map without a size (card connected before
+    // it is laid out, or in a hidden tab): the observer retries once it has one
+    const mapEl = this.shadowRoot.getElementById('map');
+    if (!mapEl.clientWidth || !mapEl.clientHeight) return;
 
     const L = LEAF;
     this._center = center;
@@ -2045,7 +2108,6 @@ class FlightradarRadarCard extends HTMLElement {
     this.shadowRoot.getElementById('siteReadout').textContent =
       (this._config.site_label || this._hass?.config?.location_name || 'HOME').toUpperCase();
 
-    const mapEl = this.shadowRoot.getElementById('map');
     this._map = L.map(mapEl, {
       zoomControl: false, attributionControl: false, dragging: false,
       scrollWheelZoom: false, doubleClickZoom: false, boxZoom: false,
@@ -2085,17 +2147,6 @@ class FlightradarRadarCard extends HTMLElement {
     L.circleMarker(homeLatLng, {
       radius: 4, color: accent, weight: 1, fillColor: accent, fillOpacity: 1,
     }).addTo(this._map);
-
-    if (!this._resizeObserver) {
-      this._resizeObserver = new ResizeObserver(() => {
-        this._updateFitHeight();
-        this._layoutRim();
-        if (!this._map) return;
-        this._map.invalidateSize();
-        if (this._homeBounds) this._map.fitBounds(this._homeBounds, { animate: false });
-      });
-      this._resizeObserver.observe(this.shadowRoot.getElementById('frame'));
-    }
 
     if (this._pendingFlights) {
       const flights = this._pendingFlights;
@@ -2603,7 +2654,7 @@ class FlightradarRadarCard extends HTMLElement {
     const line = (label, text) => lines.push(`<b>${label}</b> ${text}`);
     const center = this._center || this._resolveCenter();
     const centerSrc = center && center.src ? center.src : 'HA home location';
-    line('CARD', `v${CARD_VERSION} · Leaflet ${LEAFLET_VERSION} · theme ${esc(cfg.theme)} · sweep ${cfg.sweep_period}s`
+    line('CARD', `v${CARD_VERSION} · Leaflet ${LEAF.version} · theme ${esc(cfg.theme)} · sweep ${cfg.sweep_period}s`
       + ` · trail ${esc(cfg.trail_style)} ${cfg.trail_length} · smooth ${cfg.smooth_motion ? 'on' : 'off'}`
       + ` · sound ${esc(cfg.sound_alerts)}${cfg.alert_distance_km ? ` · alert ${cfg.alert_distance_km} km` : ''}`);
     line('CENTRE', center ? `${center.lat.toFixed(4)}, ${center.lon.toFixed(4)} (${centerSrc}) · range ${cfg.radius_km} km`
@@ -2650,7 +2701,7 @@ class FlightradarRadarCard extends HTMLElement {
       const areaText = cfg.transit_source !== TRANSIT_SOURCE ? ''
         : !areas.length ? ' · no Trafiklab area sensor found'
         : ` · areas ${areas.map((st) => `${esc(st.entity_id)} ${st.state === 'unavailable' ? 'unavailable'
-          : `${esc(st.state)} vehicles${st.attributes.radius_km ? ` in ${st.attributes.radius_km} km` : ''}`}`
+          : `${esc(st.state)} vehicles${st.attributes.radius_km ? ` in ${esc(st.attributes.radius_km)} km` : ''}`}`
           + (st.attributes.last_error ? ` (error: ${esc(st.attributes.last_error)})` : '')).join(', ')}`;
       line('TRANSIT', `source ${esc(cfg.transit_source)} → ${n} entities · ${kinds.transit} on scope`
         + ` · trails ${cfg.transit_trails ? 'on' : 'off'}`
@@ -2674,7 +2725,7 @@ class FlightradarRadarCard extends HTMLElement {
     }
     const w = cfg.weather_entity ? states[cfg.weather_entity] : null;
     const sky = [
-      cfg.weather_entity ? `weather ${esc(cfg.weather_entity)} ${w ? `ok (bearing ${w.attributes.wind_bearing ?? '—'}, speed ${w.attributes.wind_speed ?? '—'})` : 'not found'}` : 'weather off',
+      cfg.weather_entity ? `weather ${esc(cfg.weather_entity)} ${w ? `ok (bearing ${esc(w.attributes.wind_bearing ?? '—')}, speed ${esc(w.attributes.wind_speed ?? '—')})` : 'not found'}` : 'weather off',
       cfg.show_sun ? `sun ${states['sun.sun'] ? 'ok' : 'sun.sun not found'}` : 'sun off',
       cfg.show_moon ? `moon ${this._rimMoon ? 'computed' : 'waiting'}` : 'moon off',
     ];
